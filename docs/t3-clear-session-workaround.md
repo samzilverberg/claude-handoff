@@ -1,16 +1,16 @@
 # T3 Code: `/clear` and the stale Claude session (decision record)
 
-Status: **fixed upstream in T3 Code (Beta) 0.1.10** by
+Status: **retired in plugin v0.12.0** (2026-12-09). Fixed upstream in T3 Code (Beta) 0.1.10 by
 [pingdotgg/t3code#35054](https://github.com/pingdotgg/t3code/pull/35054) ("fix(server): Claude threads resume the
 session /clear started", merged 2026-11-12, closes
-[#24152](https://github.com/pingdotgg/t3code/issues/24152); first nightly `0.1.10-nightly.20261112.4603`). Since
-plugin v0.7.1 (2026-11-18) the alias is made **only for T3 < 0.1.10** (see "Since 0.7.1" below); the exit plan is done.
-Before that: active workaround from v0.6.0 (2026-10-26), fallback only since v0.7.0 (2026-11-12), when the T3 layer
-switched to T3's native fresh session on >= 0.1.9 (PR #30325), which T3 tracks itself (see "Since 0.7"). Existing
-aliases and `.pre-handoff` files stay in place: threads aliased before still resume through them.
+[#24152](https://github.com/pingdotgg/t3code/issues/24152); first nightly `0.1.10-nightly.20261112.4603`). v0.12.0
+requires T3 Code >= 0.1.10 and has no alias code left (see "Since 0.12.0" below). History: active workaround from
+v0.6.0 (2026-10-26), fallback only since v0.7.0 (2026-11-12), when the T3 layer switched to T3's native fresh session
+on >= 0.1.9 (PR #30325); alias only for T3 < 0.1.10 since v0.7.1 (2026-11-18). Existing aliases and `.pre-handoff`
+files stay on disk, untouched: threads aliased before still resume through them.
 
-This doc covers what broke, what we tried, what we measured, why we chose the symlink alias, and how to take it out
-once T3 fixes the bug. The README's "T3 Code layer" section describes the current behaviour. This doc keeps the
+This doc covers what broke, what we tried, what we measured, why we chose the symlink alias, and how it was taken
+out once T3 fixed the bug. The README's "T3 Code layer" section describes the current behaviour. This doc keeps the
 reasoning behind it.
 
 ## The problem
@@ -237,16 +237,17 @@ fresh flow (threshold → nudge → one fresh `/handoff:resume` → adopted) is 
 the new process. Tests: `tests/t3_test.sh` sections S (version gate, incl. nightlies) and T (`/clear` flow on 0.1.10;
 the fake plays T3 recording the new id and replacing the process on the next turn).
 
-## When upstream fixes it (exit plan) — done in 0.7.1
+## When upstream fixes it (exit plan) — done (0.7.1, 0.12.0)
 
 Outcome: upstream shipped the fix as #35054 (not #24168) in T3 Code 0.1.10. Contrary to step 1 below, `t3.sh alias`
 did **not** see R == NEW (T3 records NEW after `SessionStart(clear)`), so 0.7.0 kept aliasing; 0.7.1 gates the alias
-on the server version instead. Steps 2 and 3 were carried out as described (see "Since 0.7.1"). What remains:
+on the server version instead. Steps 2 and 3 were carried out as described (see "Since 0.7.1"). The remaining step is
+done in 0.12.0 (see "Since 0.12.0"):
 
-- The alias, the `aliased-by` mapping and the T3 `/clear` replay in the tests can go once the minimum supported T3 is
-  >= 0.1.10.
+- ~~The alias, the `aliased-by` mapping and the T3 `/clear` replay in the tests can go once the minimum supported T3 is
+  >= 0.1.10.~~ Done in 0.12.0: minimum T3 Code 0.1.10; alias, `/clear` flow, `session_key` and their tests removed.
 - Keep `recover` and the UserPromptSubmit block while old stuck threads exist, and leave existing `.pre-handoff` files
-  and links in place.
+  and links in place. Kept in 0.12.0.
 
 The plan as written at 0.7:
 
@@ -336,6 +337,38 @@ session adopted the doc in 1 s; runs: start, user turn, nudge, ask, wake, fresh;
 process at the fresh start, so no real wake of a replaced process happened; the installed hook fed three
 `<task-notification>` prompts as the old session against the live db: three blocks, one log line, nothing sent.
 
+## Since 0.12.0: T3 Code >= 0.1.10 required, alias code removed
+
+The user base runs T3 Code >= 0.1.10 (0.1.15 at the time), where the alias step was already skipped and the
+`/clear` flow only ran when forced (`HANDOFF_T3_FRESH=false`), without `T3CODE_THREAD_ID`, or with t3ctl < 0.8.0.
+
+- **Preflight** (`t3.sh check` and every mode): T3 Code >= 0.1.10 (`T3 Code <v> is too old: T3 automation needs T3
+  Code (Beta) >= 0.1.10: update T3 Code to 0.1.10 or later`), `capabilities.freshContext`, t3ctl >= 0.8.0,
+  `T3CODE_THREAD_ID` set and equal to the resolved thread. Anything missing is refused with its reason (SessionStart
+  warning, Stop message): no T3 auto-handoff, the base `/clear` + `/handoff:resume` path. Plain Claude CLI is
+  unaffected (host guard first; nothing runs with `T3_AUTOCLEAR` off).
+- **Removed:** `t3.sh alias` and its call from `SessionStart(clear)`; the `--bg follow` check; the `--bg clear` worker
+  (`/clear`, wait for `state/cleared/<sid>`, `/handoff:resume`) and the clear/fresh flow choice (`FLOW`,
+  `HANDOFF_T3_FRESH`); `state/aliases`, `state/aliased-by` and `state/tombstones/aliased` writes; `session_key` and
+  every lookup through it (Stop, PreCompact, SessionEnd, UserPromptSubmit, `/handoff:now`, recover, the `key` field of
+  `by-thread/<thread>.json` and the second tombstone it fed at adoption); the `nativeConversationHeadRef` guard;
+  `t3_follows_clear` and its nightly parsing; `SessionStart(clear)`'s `state/cleared/<old>` marker (only the `/clear`
+  worker read it; the fresh worker's marker comes from `SessionStart(startup)`) and its `T3_RESUMING` suppression.
+  `T3_AUTOCLEAR`, `T3_DEFER` and `/handoff:now` all went through `t3.sh clear`, which now always sends the fresh
+  `/handoff:resume`.
+- **Kept:** `recover` and the UserPromptSubmit tombstone block with the 0.10.1 wake gating (threads `/clear`ed in
+  place by plugin <= 0.5, or left on a pre-`/clear` session by T3 < 0.1.10); the `/clear` tombstone chain for thread
+  resolution; `by-session/<sid>.md` (a Claude-side `/clear` on >= 0.1.10 runs the next turn in a new process); the
+  background-work ask; the loop guard.
+- **Threads aliased by 0.6:** T3 resumes R, whose `<R>.jsonl` links to the newest aliased session's transcript; the
+  process reports R, so hooks get `session_id` R and state, doc (`sessions/R.md`) and tombstone are keyed by R without
+  the `aliased-by` lookup. Its next handoff moves the thread to a fresh session (test U in `tests/t3_test.sh`: resume of
+  R is live, its doc and state are found, the handoff runs, R is tombstoned, link / `.pre-handoff` / alias files
+  untouched). Recovery chains start at the session T3 resumes, which is R for an aliased thread, so its doc is found
+  under its own name. Not covered: a process still alive since 0.6 under a post-`/clear` id (never respawned as R);
+  its Stop now looks for `sessions/<that id>.md` and asks for a new document at the next threshold. No read-only
+  fallback kept: nothing is orphaned that a re-ask does not replace, and T3 respawns such processes as R anyway.
+
 ## Timeline
 
 - v0.4.0: `/clear` + `/handoff:resume` sent with t3ctl. Silently broken by T3's db move.
@@ -361,3 +394,6 @@ process at the fresh start, so no real wake of a replaced process happened; the 
   session blocked and logged, nothing sent (thread 569772de); routing mirrors T3 0.1.12; background-work ask only to
   the session T3 checks, once per handoff; fresh worker cancels when a compact consumed the doc (383ac993); no
   duplicate nudge. Verified live on 0.1.12 (see above).
+- v0.12.0 (2026-12-09): requires T3 Code >= 0.1.10 (preflight names the reason, "update T3 Code to 0.1.10 or later");
+  alias, `/clear` flow, `session_key` / `aliased-by` keying and their tests removed; recovery, wake gating,
+  by-session copies kept. Smoke-tested live on T3 Code 0.1.15.
