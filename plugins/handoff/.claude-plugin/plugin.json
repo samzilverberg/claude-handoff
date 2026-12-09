@@ -1,6 +1,6 @@
 {
   "name": "handoff",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Write a handoff document at the end of the turn that crosses a context threshold (or now, with /handoff:now, optionally onto another model or effort under T3 Code), stage it for the next context, and resume after /clear. Auto-compact stays a safeguard only.",
   "author": {
     "name": "Sam Zilverberg",

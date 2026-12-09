@@ -200,4 +200,60 @@ cups m9 "/handoff:now" >/dev/null; ctr m9 1000; cstop m9 >/dev/null; cstop m9 tr
 check "off: gives up after 2 requests" 'jq -r .systemMessage <<<"$O" | grep -q "Handoff file is missing" && [ ! -f "$HC/state/manual/m9.json" ]'
 O="$(cstop m9)"; check "off: back to normal afterwards (below threshold: nothing)" '[ -z "$O" ]'
 
+# ---- Codex: $handoff:now (codex-userprompt.sh / codex-stop.sh). Codex has no T3CODE_THREAD_ID: t3.sh finds the thread.
+X="$W/codex"; mkdir -p "$X"; HX="$X/.claude/handoff"
+xtok() { printf '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":%s,"output_tokens":0},"model_context_window":475000}}}\n' "$2" >> "$W/x-$1.jsonl"; }
+xstop() { jq -nc --arg s "$1" --arg t "$W/x-$1.jsonl" --arg c "$X" --argjson a "${2:-false}" '{session_id:$s, transcript_path:$t, cwd:$c, hook_event_name:"Stop", stop_hook_active:$a}' \
+  | env -u T3CODE_THREAD_ID -u CLAUDE_PROJECT_DIR CLAUDE_HANDOFF_NESTED="" bash "$SCR/codex-stop.sh"; }
+xups() { jq -nc --arg s "$1" --arg p "$2" --arg c "$X" '{session_id:$s, prompt:$p, cwd:$c, hook_event_name:"UserPromptSubmit"}' \
+  | env -u T3CODE_THREAD_ID -u CLAUDE_PROJECT_DIR CLAUDE_HANDOFF_NESTED="" bash "$SCR/codex-userprompt.sh"; }
+xmf() { jq -r ".$2" "$HX/state/manual/$1.json" 2>/dev/null; }
+export HANDOFF_T3_AUTOCLEAR=true
+O="$(xups x0 "hello")"; check "codex prompt: ordinary message untouched" '[ -z "$O" ]'
+O="$(xups x0 "\$handoff:nowhere")"; check "codex prompt: other skill untouched" '[ -z "$O" ] && [ ! -f "$HX/state/manual/x0.json" ]'
+O="$(xups x0 "see \$handoff:now later")"; check "codex prompt: mention -> warned, nothing armed" 'jq -r .systemMessage <<<"$O" | grep -q "\$handoff:now in this message was not taken as a request" && [ ! -f "$HX/state/manual/x0.json" ]'
+O="$(xups x0 "why does \$handoff:now not work?")"; check "codex prompt: question is a mention" 'jq -r .systemMessage <<<"$O" | grep -q "reads as a question" && [ ! -f "$HX/state/manual/x0.json" ]'
+xkind() { CLAUDE_PROJECT_DIR="$X" HANDOFF_AGENT=codex CLAUDE_HANDOFF_NESTED="" bash -c "source '$SCR/handoff-lib.sh'; manual_find \"\$1\" '\$handoff:now'; printf '%s|%s' \"\$MF_KIND\" \"\$MF_ARGS\"" _ "$1"; }
+check "codex find: start" '[ "$(xkind "\$handoff:now sonnet")" = "start| sonnet" ]'
+check "codex find: line" '[ "$(xkind "fix the test
+\$handoff:now low")" = "line| low" ]'
+check "codex find: inline after then" '[ "$(xkind "fix x, then \$handoff:now")" = "inline|" ]'
+check "codex find: inside code is none" '[ "$(xkind "run \`\$handoff:now\` later")" = "none|" ]'
+check "codex find: /handoff:now not matched by the \$ form" '[ "$(xkind "/handoff:now")" = "none|" ]'
+reset_calls; O="$(xups x5 "fix the parser, then \$handoff:now low")"
+check "codex prompt: inline request armed after the rest of the message" '[ "$(xmf x5 effort)" = low ] && ctx "$O" | grep -q "First do the rest of what this message asks (everything before \$handoff:now"'
+
+reset_calls; O="$(xups x1 "\$handoff:now gpt-6.2-sol high then run the e2e suite")"
+check "codex arm: model resolved without T3CODE_THREAD_ID" 'calls | grep -q "^model x1 m=gpt-6.2-sol e=high" && [ "$(xmf x1 effort)" = high ] && [ "$(xmf x1 note)" = "then run the e2e suite" ]'
+check "codex arm: request names the document, file-writing tools" 'ctx "$O" | grep -q "sessions/x1.md" && ctx "$O" | grep -q "apply_patch" && ! ctx "$O" | grep -q "Write tool"'
+check "codex arm: request quotes the Codex command" 'ctx "$O" | grep -q "(\$handoff:now)"'
+check "codex arm: user told Codex writes" 'jq -r .systemMessage <<<"$O" | grep -q "Codex writes the handoff document"'
+xtok x1 40000; reset_calls; O="$(xstop x1)"
+check "codex stop: below threshold, no doc -> request (own T3 turn)" 'calls | grep -q "^nudge x1" && jq -r .systemMessage <<<"$O" | grep -q "^Handoff (\$handoff:now (model claude-gpt-6.2-sol-9, effort high)): context is 40000 tokens"'
+check "codex stop: manual request text" 'grep -q "asked to hand this conversation off now (\$handoff:now)" "$HX/state/x1.nudge.txt"'
+doc "$HX/sessions/x1.md"; reset_calls; O="$(xstop x1)"
+check "codex stop: staged, fresh send with model/effort/note" 'calls | grep -q "^clear x1 file=x1.md fm=claudeAgent/claude-gpt-6.2-sol-9 fe=high args=then run the e2e suite"'
+check "codex stop: marker consumed" '[ ! -f "$HX/state/manual/x1.json" ]'
+reset_calls; O="$(xstop x1)"; check "codex stop: latched, nothing sent twice" '! calls | grep -q "^clear"'
+
+# /handoff:now typed in a Codex thread works too; loop guard bypassed
+export HANDOFF_THRESHOLD=100000
+xups x2 "/handoff:now" >/dev/null; doc "$HX/sessions/x2.md"; xtok x2 150000; reset_calls; xstop x2 >/dev/null
+check "codex stop: /handoff:now form, loop guard bypassed" 'calls | grep -q "^clear x2 file=x2.md$"'
+unset HANDOFF_THRESHOLD
+
+# a tombstoned (handed-off) Codex session does not arm
+mkdir -p "$HX/state/tombstones"; echo '{}' > "$HX/state/tombstones/x3.json"
+O="$(xups x3 "\$handoff:now")"; check "codex arm: tombstoned session not armed" '[ ! -f "$HX/state/manual/x3.json" ]'
+
+# T3_AUTOCLEAR off: no T3, model dropped, user starts a new session and uses $handoff:resume
+export HANDOFF_T3_AUTOCLEAR=false
+reset_calls; O="$(xups x4 "\$handoff:now sonnet keep going")"
+check "codex off: model dropped, warned" '[ -z "$(xmf x4 model)" ] && jq -r .systemMessage <<<"$O" | grep -q "needs T3 Code" && jq -r .systemMessage <<<"$O" | grep -q "\$handoff:resume" && [ -z "$(calls)" ]'
+xtok x4 1000; O="$(xstop x4)"
+check "codex off: Stop block with the manual request" '[ "$(jq -r .decision <<<"$O")" = block ] && jq -r .reason <<<"$O" | grep -q "asked to hand this conversation off now"'
+doc "$HX/sessions/x4.md"; O="$(xstop x4 true)"
+check "codex off: staged, /new + \$handoff:resume, note hint" 'jq -r .systemMessage <<<"$O" | grep -q "Start a new session (/new) and resume with \$handoff:resume" && jq -r .systemMessage <<<"$O" | grep -q "add it after \$handoff:resume" && [ ! -f "$HX/state/manual/x4.json" ]'
+O="$(xstop x4)"; check "codex off: back to normal afterwards" '[ -z "$O" ]'
+
 echo "-----"; echo "passed: $P  failed: $F"; [ $F -eq 0 ]

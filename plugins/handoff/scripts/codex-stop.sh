@@ -3,6 +3,8 @@
 #  THRESHOLD: ask Codex to write sessions/<sid>.md (max 2 asks), check the sections, then hand off:
 #             T3 Code (T3_AUTOCLEAR): t3.sh sends the document to the same thread as a fresh session (T3 starts a new
 #             Codex session there); elsewhere the user starts a new session and resumes from the file.
+#  $handoff:now (manual_arm in handoff-lib.sh, armed by codex-userprompt.sh): hand off now, whatever the context size,
+#             optionally onto another model / effort (T3: `threads send --fresh -m … -e …`), with the user's note.
 #  LIVE_FROM / LIVE_EVERY: running handoff below the threshold, as for Claude.
 # Codex runs one app-server for all T3 threads (one pid, no T3CODE_THREAD_ID), so everything is keyed by the Codex
 # session id; t3.sh finds the thread in T3's db by that id. Requests to the model: under T3 a separate turn (t3.sh
@@ -36,28 +38,37 @@ emit_nudge() {
   jq -nc --arg m "$1${R:+ (T3 turn not used: $R)}" --arg r "[handoff plugin] $2" '{systemMessage:$m, decision:"block", reason:$r}'
 }
 
+# $handoff:now: this session hands off now, whatever its size. The document counts once it was (re)written after the
+# arming; HEAD opens every message of the handoff branch.
+MANUAL=""; MAN_AT=0
+if is_manual "$SID"; then MANUAL=1; MAN_AT="$(manual_get "$SID" at)"; MAN_AT="${MAN_AT:-0}"; fi
+if [ -n "$MANUAL" ]; then HEAD="Handoff (\$handoff:now$(manual_desc "$SID")): context is ${CTX} tokens."
+else HEAD="Handoff: context is ${CTX} tokens (limit ${THR})."; fi
+
 # Loop guard: a session that starts at or above the threshold (a big handoff document, a threshold below the fresh
 # context's base size) would hand off again at once, every session. Such a session (first Stop at or above the
 # threshold) hands off only after growing by LIVE_EVERY since that first Stop, unless a handoff is already under way
 # (FINAL_AT set). LOOP_GUARD=false turns it off.
 FIRST="$(state_get "$SID" first_ctx)"; [ -n "$FIRST" ] || { FIRST="$CTX"; state_set "$SID" first_ctx "$CTX"; }
-if [ "$(cfg LOOP_GUARD true)" = true ] && [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ] && [ "$FIRST" -ge "$THR" ] && [ -z "$(state_get "$SID" final_written_ctx)" ] && [ $((CTX - FIRST)) -lt "$LIVE_EVERY" ]; then
+if [ -z "$MANUAL" ] && [ "$(cfg LOOP_GUARD true)" = true ] && [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ] && [ "$FIRST" -ge "$THR" ] && [ -z "$(state_get "$SID" final_written_ctx)" ] && [ $((CTX - FIRST)) -lt "$LIVE_EVERY" ]; then
   log codex-stop "ctx $CTX >= thr $THR but the session started at $FIRST (< $LIVE_EVERY growth): no handoff yet"
   exit 0
 fi
-if [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ]; then
+if [ -n "$MANUAL" ] || { [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ]; }; then
   ATTEMPTS="$(state_get "$SID" final_attempts)"; ATTEMPTS="${ATTEMPTS:-0}"
   FINAL_AT="$(state_get "$SID" final_written_ctx)"
   MISSING=""; [ -s "$F" ] && MISSING="$(missing_sections "$F")"
   PUB_AT="$(state_get "$SID" pub_ctx)"   # growth since this version was staged (see note_publish)
-  if [ -s "$F" ] && [ -z "$MISSING" ] && [ -n "$PUB_AT" ] && [ "$ACTIVE" != "true" ] && [ "$(state_get "$SID" t3_clear)" != "1" ] \
+  if [ -z "$MANUAL" ] && [ -s "$F" ] && [ -z "$MISSING" ] && [ -n "$PUB_AT" ] && [ "$ACTIVE" != "true" ] && [ "$(state_get "$SID" t3_clear)" != "1" ] \
      && [ $((CTX - PUB_AT)) -ge "$LIVE_EVERY" ]; then
     state_set "$SID" final_written_ctx "$CTX"
     emit_nudge "Handoff: context is ${CTX} tokens (limit ${THR}), ${LIVE_EVERY}+ tokens past the last handoff. Asking Codex to refresh the handoff document." \
                "The context window is at ${CTX} tokens, past the handoff limit of ${THR}, and the handoff document $F is out of date. Before stopping: update it so every section reflects the current state (overwrite the file; Standing instructions and Decisions log are append-only, add new entries and re-tag old ones). ${SECTIONS} Then stop; do not continue the task."
     exit 0
   fi
-  if [ -s "$F" ] && [ -z "$MISSING" ] && [ -n "$FINAL_AT" ]; then
+  # ready: complete, and requested in this session (threshold) or written after $handoff:now armed it (manual)
+  READY=""; if [ -n "$MANUAL" ]; then [ "$(mtime "$F")" -ge "$MAN_AT" ] && READY=1; else [ -n "$FINAL_AT" ] && READY=1; fi
+  if [ -s "$F" ] && [ -z "$MISSING" ] && [ -n "$READY" ]; then
     [ "$ACTIVE" = "true" ] && state_set "$SID" final_written_ctx "$CTX"
     # document checks before the first staging (doc_problems: probable secrets, size): up to 2 fix requests. After
     # that: staged with a warning, except that a document with probable secrets is not sent into the T3 thread
@@ -82,34 +93,38 @@ if [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ]; then
     log publish "codex sid=$SID <- $F"
     if [ -n "$NOSEND" ]; then
       release_held_prompt "$SID" "document not sent (probable secrets)"
-      jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}).${DW} Not sent automatically: redact $F, then start a fresh session and ask it to resume from that file." '{systemMessage:$m}'
+      jq -nc --arg m "${HEAD}${DW} Not sent automatically: redact $F, then start a fresh session and ask it to resume from that file." '{systemMessage:$m}'
     elif [ "$T3ON" = "true" ] && [ "$(state_get "$SID" t3_clear)" = "1" ]; then
       RS="$(cat "$HANDOFF_DIR/state/$SID.t3clear" 2>/dev/null)"
       case "$RS" in
-        failed:*) jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}).${DW} Handoff written to $F, but the automatic T3 handoff failed (${RS#failed:}). Start a fresh session (T3 composer: /clear) and ask it to resume from $F." '{systemMessage:$m}';;
-        *)        jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}).${DW} Handoff written; the automatic T3 handoff is already scheduled (${RS:-pending}; see hooks.log [t3])." '{systemMessage:$m}';;
+        failed:*) jq -nc --arg m "${HEAD}${DW} Handoff written to $F, but the automatic T3 handoff failed (${RS#failed:}). Start a fresh session (T3 composer: /clear) and resume with \$handoff:resume (or ask it to resume from $F)." '{systemMessage:$m}';;
+        *)        jq -nc --arg m "${HEAD}${DW} Handoff written; the automatic T3 handoff is already scheduled (${RS:-pending}; see hooks.log [t3])." '{systemMessage:$m}';;
       esac
-    elif [ "$T3ON" = "true" ] && is_armed "$SID"; then
-      jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}).${DW} Handoff written; this thread continues in a fresh session when you send your next message (T3_DEFER: that message runs there)." '{systemMessage:$m}'
-    elif [ "$T3ON" = "true" ] && [ -z "$(pending_prompt "$SID")" ] && [ "$(t3_defer)" = resume ] && defer_arm "$SID" resume; then
-      jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}).${DW} Handoff written; this thread continues in a fresh session when you send your next message (T3_DEFER=resume: that message runs there)." '{systemMessage:$m}'
+    elif [ -z "$MANUAL" ] && [ "$T3ON" = "true" ] && is_armed "$SID"; then
+      jq -nc --arg m "${HEAD}${DW} Handoff written; this thread continues in a fresh session when you send your next message (T3_DEFER: that message runs there)." '{systemMessage:$m}'
+    elif [ -z "$MANUAL" ] && [ "$T3ON" = "true" ] && [ -z "$(pending_prompt "$SID")" ] && [ "$(t3_defer)" = resume ] && defer_arm "$SID" resume; then
+      jq -nc --arg m "${HEAD}${DW} Handoff written; this thread continues in a fresh session when you send your next message (T3_DEFER=resume: that message runs there)." '{systemMessage:$m}'
     elif [ "$T3ON" = "true" ]; then
       # T3_DEFER: a held message (pending prompt) is appended to the document in the fresh session's first message
-      R="$(HANDOFF_AGENT=codex HANDOFF_RESUME_ARGS="$(pending_prompt "$SID")" bash "$T3SH" "$ROOT" "$LOG" "$SID" clear "$F")"
+      # $handoff:now: the user's note instead, and the model / effort go on the fresh send (-m / -e)
+      RA="$(pending_prompt "$SID")"; [ -n "$MANUAL" ] && [ -s "$HANDOFF_DIR/state/$SID.manual-note.txt" ] && RA="$HANDOFF_DIR/state/$SID.manual-note.txt"
+      R="$(HANDOFF_AGENT=codex HANDOFF_RESUME_ARGS="$RA" HANDOFF_FRESH_MODEL="$(manual_get "$SID" model)" HANDOFF_FRESH_EFFORT="$(manual_get "$SID" effort)" bash "$T3SH" "$ROOT" "$LOG" "$SID" clear "$F")"
       case "$R" in
         *scheduled*) state_set "$SID" t3_clear 1
-                     jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}).${DW} Handoff written; once this turn ends the plugin sends it to this thread as a fresh session. ${R}" '{systemMessage:$m}';;
+                     jq -nc --arg m "${HEAD}${DW} Handoff written; once this turn ends the plugin sends it to this thread as a fresh session. ${R}" '{systemMessage:$m}';;
         *)           release_held_prompt "$SID" "automatic handoff skipped"
-                     jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}).${DW} Handoff written to $F. Automatic T3 handoff skipped (${R:-no reason}); start a fresh session (T3 composer: /clear) and ask it to resume from $F." '{systemMessage:$m}';;
+                     jq -nc --arg m "${HEAD}${DW} Handoff written to $F. Automatic T3 handoff skipped (${R:-no reason}); start a fresh session (T3 composer: /clear) and resume with \$handoff:resume (or ask it to resume from $F)." '{systemMessage:$m}';;
       esac
     else
-      jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}).${DW} Handoff written to $F. Start a new session (/new) and ask it to resume from that file (or: \$handoff-resume)." '{systemMessage:$m}'
+      MX=""; [ -n "$MANUAL" ] && [ -s "$HANDOFF_DIR/state/$SID.manual-note.txt" ] && MX=" To pass your \$handoff:now note on, add it after \$handoff:resume."
+      jq -nc --arg m "${HEAD}${DW} Handoff written to $F. Start a new session (/new) and resume with \$handoff:resume (or ask it to resume from that file).${MX}" '{systemMessage:$m}'
     fi
+    manual_done "$SID" staged
     exit 0
   fi
   if [ "$ATTEMPTS" -ge 2 ]; then
-    release_held_prompt "$SID" "no complete handoff document after 2 requests"
-    jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}). Handoff file $F is $( [ -s "$F" ] && echo "incomplete (missing: $(echo $MISSING | tr '\n' ' '))" || echo missing ) after 2 requests; not handing off automatically." '{systemMessage:$m}'
+    release_held_prompt "$SID" "no complete handoff document after 2 requests"; manual_done "$SID" "no document after 2 requests"
+    jq -nc --arg m "${HEAD} Handoff file $F is $( [ -s "$F" ] && echo "incomplete (missing: $(echo $MISSING | tr '\n' ' '))" || echo missing ) after 2 requests; not handing off automatically." '{systemMessage:$m}'
     exit 0
   fi
   state_set "$SID" final_attempts "$((ATTEMPTS+1))"; state_set "$SID" final_written_ctx "$CTX"
@@ -120,13 +135,15 @@ if [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ]; then
   else
     WHAT="Write the handoff document. $WRITE"
   fi
-  REQ="The context window is at ${CTX} tokens, past the handoff limit of ${THR}. This conversation will continue in a fresh context that sees only the repo and a handoff document. Before stopping: ${WHAT} ${SECTIONS} Then stop; do not continue the task."
+  if [ -n "$MANUAL" ]; then REQ="The user asked to hand this conversation off now (\$handoff:now). This conversation"
+  else REQ="The context window is at ${CTX} tokens, past the handoff limit of ${THR}. This conversation"; fi
+  REQ="${REQ} will continue in a fresh context that sees only the repo and a handoff document. Before stopping: ${WHAT} ${SECTIONS} Then stop; do not continue the task."
   # T3_DEFER=all: nothing now; the user's next message starts the handoff (see defer_on_prompt)
-  if [ "$(t3_defer)" = all ] && [ "$ATTEMPTS" -eq 0 ] && [ "$ACTIVE" != "true" ] && defer_arm "$SID" all "$REQ"; then
+  if [ -z "$MANUAL" ] && [ "$(t3_defer)" = all ] && [ "$ATTEMPTS" -eq 0 ] && [ "$ACTIVE" != "true" ] && defer_arm "$SID" all "$REQ"; then
     jq -nc --arg m "Handoff: context is ${CTX} tokens (limit ${THR}). Handoff due: it runs when you send your next message (T3_DEFER=all: handoff document first, then your message in a fresh session)." '{systemMessage:$m}'
     exit 0
   fi
-  emit_nudge "Handoff: context is ${CTX} tokens (limit ${THR}). Asking Codex to write the handoff document." "$REQ"
+  emit_nudge "${HEAD} Asking Codex to write the handoff document." "$REQ"
   exit 0
 fi
 

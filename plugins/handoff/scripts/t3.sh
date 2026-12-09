@@ -216,7 +216,7 @@ if [ "$MODE" = "--bg" ]; then
           awk 'NR==1&&$0=="---"{f=1;next} f&&$0=="---"{f=0;next} !f' "$FILE"
           [ -s "${HANDOFF_RESUME_ARGS:-}" ] && { printf '\n---\n\n'; cat "$HANDOFF_RESUME_ARGS"; }; } > "$Rf"
         BGASK=1
-        if ! send_when_idle "handoff (fresh session)" "$Rf" --fresh; then
+        if ! send_when_idle "handoff (fresh session)${MSEL[*]:+ (${MSEL[*]})}" "$Rf" --fresh "${MSEL[@]}"; then
           case "$WHYNOT" in
             *"$BGMARK"*) fail "handoff in a fresh session not sent: $WHYNOT. Stop this session's background work first: T3 refuses a fresh session while it runs" ;;
             *) fail "handoff in a fresh session not sent: $WHYNOT" ;;
@@ -269,19 +269,23 @@ skip() { if [ "$MODE" = "check" ]; then say "$1"; exit 1; fi; say "$1; $MODE ski
 case "$MODE" in check|nudge|clear|recover|model) ;; *) say "unknown mode '$MODE'; skipped"; exit 0;; esac
 
 # ---- model <ref|""> <effort|"">: (/handoff:now) resolve the model and effort the fresh session should run on, against
-# `t3ctl models` and this thread's current selection (T3CODE_THREAD_ID). Prints one line:
+# `t3ctl models` and this thread's current selection (T3CODE_THREAD_ID; Codex: the thread of the session id in T3's db,
+# read-only). Prints one line:
 #   ok <instanceId/model|-> <effort|->   send these with `threads send -m/-e` (- = keep the thread's)
 #   error: <reason>                      the user named something this thread cannot switch to (unknown model,
-#                                        another provider: the fresh session resumes through a Claude skill, effort
+#                                        another provider: the fresh session resumes through this agent's handoff, effort
 #                                        the model does not offer)
 #   skip: <reason>                       cannot check (no t3ctl, server down): t3ctl validates again when it sends
-# Reads only; no T3 db, no thread resolution. Effort alone is checked against the thread's current model.
+# Reads only (Codex: one db lookup). Effort alone is checked against the thread's current model.
 if [ "$MODE" = model ]; then
   WANT_M="$ARG"; WANT_E="${6:-}"
   command -v t3ctl >/dev/null 2>&1 || { echo "skip: t3ctl not on PATH"; exit 0; }
   CAT="$(t3json models)"
   jq -e 'type=="array" and length>0' >/dev/null 2>&1 <<<"$CAT" || { echo "skip: t3ctl models gave no model list (is T3 Code running?)"; exit 0; }
-  CUR="null"; [ -n "$T3TID" ] && CUR="$(thread_json "$T3TID" | jq -c '.modelSelection // null' 2>/dev/null)"; [ -n "$CUR" ] || CUR="null"
+  MTID="$T3TID"
+  [ -z "$MTID" ] && [ "$AGENT" = codex ] && [ -n "$SID" ] && [ -r "$T3DB" ] && \
+    MTID="$(q "select thread_id from $V2T where json_extract(payload_json,'\$.nativeThreadRef.nativeId')='$SID' order by updated_at desc limit 1")"
+  CUR="null"; [ -n "$MTID" ] && CUR="$(thread_json "$MTID" | jq -c '.modelSelection // null' 2>/dev/null)"; [ -n "$CUR" ] || CUR="null"
   # aliases: the user's own t3ctl ones (config.json modelAliases) first, then the catalog's (T3's). t3ctl's built-in
   # aliases are left out: they lag behind the catalog (t3ctl 0.8.0: opus -> claude-opus-4-8, sonnet -> claude-sonnet-4-6).
   UAL="$(jq -c '.modelAliases // {}' "${T3CTL_CONFIG_DIR:-$HOME/.config/t3ctl}/config.json" 2>/dev/null)"; [ -n "$UAL" ] || UAL="{}"
@@ -317,7 +321,7 @@ if [ "$MODE" = model ]; then
     | if ($res.keep|not) and $h == null then
         "error: unknown model \"\($m)\". Models here: \([$cat[] | select($ci==null or .instanceId==$ci) | .model] | join(", "))"
       elif ($res.keep|not) and $ci != null and $h.instanceId != $ci then
-        "error: \($h.model) runs on provider \($h.provider // $h.instanceId), this thread on \($ci): a handoff keeps the provider (the fresh session resumes through /handoff:resume)"
+        "error: \($h.model) runs on provider \($h.provider // $h.instanceId), this thread on \($ci): a handoff keeps the provider"
       elif $e != "" and $h != null and ($h|efforts|length) > 0 and (($h|efforts)|index($e)) == null then
         "error: effort \"\($e)\" is not offered by \($h.model) (allowed: \($h|efforts|join(", ")))"
       else
@@ -441,7 +445,7 @@ case "$MODE" in
     bg nudge "$TID" "$ARG" "$SID"; echo "$BGPID $ARG" > "$NP" ;;
 
   clear)
-    if [ "$AGENT" = codex ]; then say "handoff (document sent as a fresh session) scheduled for thread $TID (matched by $HOW, session $SID)"
+    if [ "$AGENT" = codex ]; then say "handoff (document sent as a fresh session$( [ -n "${HANDOFF_FRESH_MODEL:-}${HANDOFF_FRESH_EFFORT:-}" ] && echo ", model ${HANDOFF_FRESH_MODEL:--} effort ${HANDOFF_FRESH_EFFORT:--}")) scheduled for thread $TID (matched by $HOW, session $SID)"
     else say "handoff (/handoff:resume in a fresh session$( [ -n "${HANDOFF_FRESH_MODEL:-}${HANDOFF_FRESH_EFFORT:-}" ] && echo ", model ${HANDOFF_FRESH_MODEL:--} effort ${HANDOFF_FRESH_EFFORT:--}")) scheduled for thread $TID (matched by $HOW, session $SID)"; fi
     [ -n "$HANDOFF_T3_DRYRUN" ] && exit 0
     echo "pending" > "$HANDOFF_DIR/state/$SID.t3clear"; rm -f "$HANDOFF_DIR/state/$SID.bgask"   # a new handoff: its own ask

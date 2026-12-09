@@ -16,6 +16,8 @@ LOG="$HANDOFF_DIR/hooks.log"
 mkdir -p "$HANDOFF_DIR/sessions" "$HANDOFF_DIR/by-pid" "$HANDOFF_DIR/state" "$HANDOFF_DIR/state/tombstones" "$HANDOFF_DIR/state/pid-cleared"
 # Which agent runs the hooks: claude (default) or codex (scripts/codex-*.sh set HANDOFF_AGENT=codex before sourcing).
 AGENT="${HANDOFF_AGENT:-claude}"
+# agent_cmd <skill>: how the user invokes a plugin skill in this agent (/handoff:status; Codex: $handoff:status)
+agent_cmd() { if [ "$AGENT" = codex ]; then printf '$handoff:%s' "$1"; else printf '/handoff:%s' "$1"; fi; }
 # Codex plugins have no userConfig: their settings live in a KEY=VALUE file (HANDOFF_CONF, default ~/.codex/handoff.conf).
 HANDOFF_CONF="${HANDOFF_CONF:-${CODEX_HOME:-$HOME/.codex}/handoff.conf}"
 # cfg KEY default -> env HANDOFF_KEY (session override) > per-project KEY=VALUE file (.claude/handoff/handoff.conf;
@@ -331,9 +333,10 @@ defer_on_prompt() {
   return 0
 }
 
-# --- manual handoff (/handoff:now) -----------------------------------------------------------------------------------
-# The user types `/handoff:now [model] [effort] [note]` to hand off before the threshold, optionally continuing on another
-# model or effort of the same provider (T3 layer: the fresh session is sent with `threads send --fresh -m … -e …`).
+# --- manual handoff (/handoff:now; Codex: $handoff:now) --------------------------------------------------------------
+# The user types `/handoff:now [model] [effort] [note]` (Codex: the skill mention `$handoff:now …`, which T3 Code and the
+# Codex TUI send as plain text) to hand off before the threshold, optionally continuing on another model or effort of
+# the same provider (T3 layer: the fresh session is sent with `threads send --fresh -m … -e …`).
 # UserPromptSubmit arms state/manual/<sid>.json (manual_arm) and gives the turn the writing request; the Stop hook treats
 # the session as past the threshold (no loop guard, no T3_DEFER) and stages the document once it was (re)written after
 # the arming, then runs the handoff (T3_AUTOCLEAR: fresh session; else the user types /clear). The note reaches the fresh
@@ -347,9 +350,12 @@ effort_word() {
     xhigh|x-high|extra-high|extrahigh|xhi) echo xhigh;; max|maximum) echo max;; ultrathink|ultra) echo ultrathink;;
   esac
 }
-is_manual_prompt() { case "$1" in "/handoff:now"|"/handoff:now "*|"/handoff:now"$'\n'*|"/handoff:now"$'\t'*) return 0;; esac; return 1; }
-# manual_find <prompt>: is /handoff:now in this prompt a request? Sets MF_KIND, MF_ARGS (the text after the command, its
-# arguments as at the start of a message) and MF_WHY (why a mention is not a request).
+# is_manual_prompt <prompt> [cmd]: the prompt starts with the command (default /handoff:now; Codex: $handoff:now, the skill
+# mention T3 Code and the Codex TUI send as plain text)
+is_manual_prompt() { local c="${2:-/handoff:now}"; case "$1" in "$c"|"$c "*|"$c"$'\n'*|"$c"$'\t'*) return 0;; esac; return 1; }
+# manual_find <prompt> [cmd]: is the command (default /handoff:now; Codex: $handoff:now) in this prompt a request? Sets
+# MF_CMD (the command), MF_KIND, MF_ARGS (the text after the command, its arguments as at the start of a message) and
+# MF_WHY (why a mention is not a request).
 #  start    the message starts with it (is_manual_prompt; unchanged since 0.11.0, the skill runs too)
 #  line     a line starts with it (after other text: "fix the test\n/handoff:now sonnet")
 #  inline   mid-line, at the start of a sentence or clause ("Done. /handoff:now", "fix x, then /handoff:now") or right
@@ -368,15 +374,15 @@ def mask: gsub("(?<m>```[\\s\\S]*?(?:```|\\z))"; .m | blank) | gsub("(?<m>~~~[\\
   | gsub("(?<m><(?<t>[A-Za-z][\\w:-]*)[^>\\n]*>[\\s\\S]*?</\\k<t>>)"; .m | blank);
 def q: "it reads as a question";
 ($p | mask) as $m
-| [$m | match("(?:\\A|(?<=[\\s(\"'"'"']))/handoff:now(?![\\w:/\\-])"; "g") | .offset] as $os
+| [$m | match("(?:\\A|(?<=[\\s(\"'"'"']))" + ($cmd | gsub("(?<c>[$/.])"; "\\\(.c)")) + "(?![\\w:/\\-])"; "g") | .offset] as $os
 | if ($os | length) == 0 then {k: "none", a: "", w: ""}
   elif ($os | length) > 1 then {k: "mention", a: "", w: "it appears \($os | length) times"}
-  else $os[0] as $o | ($m[$o + 12:]) as $rest
+  else $os[0] as $o | ($m[$o + ($cmd | length):]) as $rest
     | ($m[0:$o] | split("\n") | last // "") as $line
     | ($rest | split("\n") | .[0] // "" | sub("[.!](?=\\s|\\z)[\\s\\S]*\\z"; "")) as $after
     | ($line | ascii_downcase | sub("\\A[\\s\\S]*[.!?;](?=\\s)"; "") | gsub("\\s+"; " ") | sub("\\A "; "") | sub(" \\z"; "")) as $sent
     | ($sent | sub("\\A[\\s\\S]*,(?= |\\z)"; "") | sub("\\A "; "")) as $clause
-    | ($p[$o + 12:] | sub("\\A[.,;:!)]+"; "")) as $args
+    | ($p[$o + ($cmd | length):] | sub("\\A[.,;:!)]+"; "")) as $args
     | if ($line | test("\\A[ \\t]*\\z")) and ($rest | test("\\A(?:\\s|\\z)")) then {k: "line", a: $args, w: ""}
       elif ($after | test("\\?")) then {k: "mention", a: "", w: q}
       elif ($rest | test("\\A(?:[\\s.,;!)]|\\z)") | not) then {k: "mention", a: "", w: "it is not followed by a space"}
@@ -386,19 +392,20 @@ def q: "it reads as a question";
       end
   end'
 manual_find() {
-  MF_KIND=none; MF_ARGS=""; MF_WHY=""
-  if is_manual_prompt "$1"; then MF_KIND=start; MF_ARGS="${1#/handoff:now}"; return 0; fi
-  case "$1" in *"/handoff:now"*) ;; *) return 0;; esac
-  local r; r="$(jq -nc --arg p "$1" "$MF_JQ" 2>/dev/null)" || return 0
+  MF_CMD="${2:-/handoff:now}"; MF_KIND=none; MF_ARGS=""; MF_WHY=""
+  if is_manual_prompt "$1" "$MF_CMD"; then MF_KIND=start; MF_ARGS="${1#"$MF_CMD"}"; return 0; fi
+  case "$1" in *"$MF_CMD"*) ;; *) return 0;; esac
+  local r; r="$(jq -nc --arg p "$1" --arg cmd "$MF_CMD" "$MF_JQ" 2>/dev/null)" || return 0
   MF_KIND="$(jq -r '.k // "none"' <<<"$r")"; MF_ARGS="$(jq -r '.a // ""' <<<"$r"; printf x)"; MF_ARGS="${MF_ARGS%?x}"
   MF_WHY="$(jq -r '.w // ""' <<<"$r")"
 }
 # manual_warn <why>: UserPromptSubmit output for a /handoff:now mention that is not read as a request: nothing armed,
-# the user is told why (systemMessage) and Claude knows it (additionalContext), instead of a silent skip.
+# the user is told why (systemMessage) and the agent knows it (additionalContext), instead of a silent skip.
 manual_warn() {
-  log manual "mention, not armed: $1"
-  jq -nc --arg m "Handoff plugin: /handoff:now in this message was not taken as a request ($1), so no handoff is armed. To hand off, start the message or a line with /handoff:now, or write it as \"… then /handoff:now\"." \
-    --arg c "Handoff plugin: the user's message contains /handoff:now, but $1, so it was read as a mention and no handoff is armed (the user was told). Do not write a handoff document. If the user does want a handoff, tell them in one line to send /handoff:now at the start of a message or line (or \"… then /handoff:now\")." \
+  local c="${MF_CMD:-/handoff:now}"
+  log manual "mention of $c, not armed: $1"
+  jq -nc --arg m "Handoff plugin: $c in this message was not taken as a request ($1), so no handoff is armed. To hand off, start the message or a line with $c, or write it as \"… then $c\"." \
+    --arg c "Handoff plugin: the user's message contains $c, but $1, so it was read as a mention and no handoff is armed (the user was told). Do not write a handoff document. If the user does want a handoff, tell them in one line to send $c at the start of a message or line (or \"… then $c\")." \
     '{systemMessage:$m, hookSpecificOutput:{hookEventName:"UserPromptSubmit", additionalContext:$c}}'
 }
 is_manual() { [ -f "$MANUAL_DIR/$1.json" ]; }
@@ -446,51 +453,57 @@ manual_parse() {
 # command, kind = start|line|inline). Prints the hook output: the writing request as additionalContext, or a block when
 # the handoff cannot be armed (bad model/effort, one already under way). line/inline: the rest of the message runs first.
 manual_arm() {
-  local sid="$1" kind="${3:-start}" key doc R m e warn="" what req desc st
+  local sid="$1" kind="${3:-start}" key doc R m e warn="" what req desc st cmd="${MF_CMD:-/handoff:now}"
   key="$sid"; doc="$HANDOFF_DIR/sessions/$key.md"
   manual_parse "$2"; m="$MP_MODEL"; e="$MP_EFFORT"
   # a T3 handoff of this session already scheduled and not finished: nothing to arm
   st="$(cat "$HANDOFF_DIR/state/$sid.t3clear" 2>/dev/null)"
   if [ "$(state_get "$key" t3_clear)" = 1 ] && { [ "$st" = pending ] || case "$st" in pending:*) true;; *) false;; esac; }; then
     log manual "not armed (sid=$sid): a T3 handoff is already scheduled ($st)"
-    jq -nc --arg r "Handoff plugin: a handoff of this session is already scheduled ($st); /handoff:now not run. See /handoff:status." '{decision:"block", reason:$r}'
+    jq -nc --arg r "Handoff plugin: a handoff of this session is already scheduled ($st); $cmd not run. See $(agent_cmd status)." '{decision:"block", reason:$r}'
     return 0
   fi
   if [ -n "$m$e" ]; then
-    if [ "$(cfg T3_AUTOCLEAR false)" = true ] && [ -n "$T3TID" ]; then
+    # Claude: this process's T3CODE_THREAD_ID; Codex (one app-server for all threads, no T3CODE_THREAD_ID): t3.sh finds
+    # the thread by the session id
+    if [ "$(cfg T3_AUTOCLEAR false)" = true ] && { [ -n "$T3TID" ] || [ "$AGENT" = codex ]; }; then
       R="$(bash "$T3SH" "$ROOT" "$LOG" "$sid" model "$m" "$e" 2>/dev/null | tail -n 1)"
       case "$R" in
         "ok "*) read -r _ m e <<<"$R";;
         "error: "*)
           log manual "not armed (sid=$sid): $R"
-          jq -nc --arg r "Handoff plugin: /handoff:now not run: ${R#error: }. Usage: /handoff:now [model] [effort] [note]; put -- before a note whose first words were read as a model or version." '{decision:"block", reason:$r}'
+          jq -nc --arg r "Handoff plugin: $cmd not run: ${R#error: }. Usage: $cmd [model] [effort] [note]; put -- before a note whose first words were read as a model or version." '{decision:"block", reason:$r}'
           return 0;;
         *) warn=" Model/effort not checked (${R#skip: }); T3 checks them when it starts the fresh session.";;
       esac
     else
-      warn=" Model/effort switching needs T3 Code with T3_AUTOCLEAR=true; after /clear pick them yourself (/model)."
+      warn=" Model/effort switching needs T3 Code with T3_AUTOCLEAR=true; in the next session pick them yourself (/model)."
       m=""; e=""
     fi
   fi
   mkdir -p "$MANUAL_DIR"; rm -f "$DEFER_DIR/$sid"   # an explicit handoff replaces a deferred one
   state_set "$key" final_attempts 0; state_set "$key" fix_attempts 0; state_set "$key" t3_clear ""
   rm -f "$HANDOFF_DIR/state/$sid.manual-note.txt"
-  [ -n "$MP_NOTE" ] && printf '%s\n\n%s\n' "The user wrote this note when they handed the previous context off (/handoff:now); take it into account before the document's Next steps:" "$MP_NOTE" > "$HANDOFF_DIR/state/$sid.manual-note.txt"
+  [ -n "$MP_NOTE" ] && printf '%s\n\n%s\n' "The user wrote this note when they handed the previous context off ($cmd); take it into account before the document's Next steps:" "$MP_NOTE" > "$HANDOFF_DIR/state/$sid.manual-note.txt"
   jq -nc --argjson at "$(now)" --arg m "$m" --arg e "$e" --arg n "$MP_NOTE" '{at:$at, model:$m, effort:$e, note:$n}' > "$MANUAL_DIR/$sid.json"
   desc="$(manual_desc "$sid")"
   log manual "armed sid=$sid ($kind)$desc${MP_NOTE:+ note=${#MP_NOTE} chars}"
-  if [ -s "$doc" ]; then what="Rewrite the handoff document $doc with the Write tool (it exists from earlier: overwrite it even if it looks current) so every section reflects the current state; Standing instructions and Decisions log are append-only."
-  else what="Write the handoff document with the Write tool to $doc."; fi
+  local tool="with the Write tool"; [ "$AGENT" = codex ] && tool="as a file (apply_patch, or a shell heredoc)"
+  if [ -s "$doc" ]; then what="Rewrite the handoff document $doc $tool (it exists from earlier: overwrite it even if it looks current) so every section reflects the current state; Standing instructions and Decisions log are append-only."
+  else what="Write the handoff document $tool at exactly this path: $doc."; fi
   local on="" nt=""
   [ -n "$desc" ] && { on="${desc# (}"; on=", to continue with ${on%)}"; }
   [ -n "$MP_NOTE" ] && nt=" The user's note for the next context (the plugin passes it on too; reflect it in Next steps): <note>${MP_NOTE}</note>."
   local first="" cont="Do not continue the task in this context." after="" when="in this turn"
   if [ "$kind" != start ]; then
-    first="First do the rest of what this message asks (everything before /handoff:now; the text after it is the command's arguments), in this turn. Then, before the turn ends: "
+    first="First do the rest of what this message asks (everything before $cmd; the text after it is the command's arguments), in this turn. Then, before the turn ends: "
     cont="Do not start further work after that."; after=", after the other requests of the same message"; when="at the end of this turn, after the rest of your message"
   fi
-  req="The user asked to hand this conversation off now (/handoff:now${after})${on}: it continues in a fresh context that sees only the repo and a handoff document. ${cont}${nt} ${first}${what} ${SECTIONS} Then stop."
+  req="The user asked to hand this conversation off now ($cmd${after})${on}: it continues in a fresh context that sees only the repo and a handoff document. ${cont}${nt} ${first}${what} ${SECTIONS} Then stop."
   local shown=""; [ -n "$MP_NOTE" ] && { shown="$(printf '%s' "$MP_NOTE" | tr '\n' ' ' | cut -c1-80)"; [ ${#MP_NOTE} -gt 80 ] && shown="$shown…"; shown=" Note for the next context: \"$shown\"."; }
-  jq -nc --arg m "Handoff plugin: manual handoff armed${desc}.${shown} Claude writes the handoff document ${when}, then $( [ "$(cfg T3_AUTOCLEAR false)" = true ] && echo "the thread continues in a fresh session" || echo "type /clear, then /handoff:resume").${warn}" --arg c "$req" \
+  local then="type /clear, then /handoff:resume" who=Claude
+  [ "$AGENT" = codex ] && { then="start a new session (/new) and resume with \$handoff:resume"; who=Codex; }
+  [ "$(cfg T3_AUTOCLEAR false)" = true ] && then="the thread continues in a fresh session"
+  jq -nc --arg m "Handoff plugin: manual handoff armed${desc}.${shown} $who writes the handoff document ${when}, then ${then}.${warn}" --arg c "$req" \
     '{systemMessage:$m, hookSpecificOutput:{hookEventName:"UserPromptSubmit", additionalContext:$c}}'
 }

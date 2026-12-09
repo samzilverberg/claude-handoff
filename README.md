@@ -11,8 +11,9 @@ under T3 Code it can continue the same thread on another model or effort. Since 
 (`sure. also do a /handoff:now`: the rest of the message runs first). See [Manual handoff](#manual-handoff-handoffnow).
 
 **OpenAI Codex** is supported too (since 0.8, same plugin dir, separate hooks): Codex writes the same document at the
-threshold, and under T3 Code the thread continues from it in a fresh Codex session automatically. See
-[Codex](#codex-openai).
+threshold, and under T3 Code the thread continues from it in a fresh Codex session automatically. Since 0.13 the
+skills are there too, as skill mentions: `$handoff:now [model] [effort] [note]`, `$handoff:status`, `$handoff:setup`,
+`$handoff:resume`. See [Codex](#codex-openai).
 
 ```
 turn ends ─Stop hook─▶ ctx ≥ THRESHOLD?  (never mid-turn)
@@ -292,11 +293,29 @@ turn ends ─Stop─▶ ctx (rollout token_count: last input + output) ≥ THRES
    │  file incomplete → one more ask naming the missing sections (max 2)
    │  file complete   → T3: `t3ctl threads send <thread> --fresh "<resume note + the document inline>"`; T3 starts a
    │                    new Codex session in the same thread and records it; the old session is tombstoned
-   │                    elsewhere: "start a new session (/new) and resume from <file>" (skill: $handoff-resume)
+   │                    elsewhere: "start a new session (/new) and resume with $handoff:resume"
 loop guard: a session whose first Stop is at or above the threshold hands off only after growing LIVE_EVERY (a fresh
             session does not bounce straight into the next handoff; see "Loop protection")
 SessionStart(compact): Codex compacted anyway → the state restarts and the model is pointed at the session's document
+$handoff:now ─UserPromptSubmit─▶ armed; this turn writes the document; its Stop hands off as above (any context size)
 ```
+
+Skills (`codex-skills/`, Codex namespaces them by plugin: `$handoff:<name>`; in T3 Code pick them from the composer's
+skill menu or type them):
+
+| Codex | Claude | What |
+| --- | --- | --- |
+| `$handoff:now [model] [effort] [note]` | `/handoff:now …` | manual handoff, see [Manual handoff](#manual-handoff-handoffnow) |
+| `$handoff:status` | `/handoff:status` | config, T3 preflight, this session's document and state, hook log (`scripts/codex-status.sh`; the session comes from `CODEX_THREAD_ID`) |
+| `$handoff:setup` | `/handoff:setup` | `.claude/handoff` + gitignore, and the config file (`THRESHOLD`, `T3_AUTOCLEAR`, …) |
+| `$handoff:resume` | `/handoff:resume` | resume from the newest document by hand (T3_AUTOCLEAR sends it inline instead) |
+
+Why they are separate files: Claude skills use Claude-only features (`` !`cmd` `` output in the skill text,
+`$ARGUMENTS`, `${CLAUDE_PLUGIN_ROOT}`, `disable-model-invocation`, `allowed-tools`); Codex puts a SKILL.md into the
+prompt as is, so its skills run the plugin scripts through the shell, and `now`/`setup` are marked explicit-only in
+`agents/openai.yaml` (`allow_implicit_invocation: false`). The work happens in the hooks either way: T3 Code (and the
+Codex TUI) send a skill mention as plain text, so `codex-userprompt.sh` sees `$handoff:now …` at the start of the
+prompt (T3's Codex adapter rewrites any skill sigil to `$`; `/handoff:now` typed as text works too).
 
 Differences from the Claude side, and why:
 
@@ -324,6 +343,7 @@ Codex runs a plugin hook only once it is trusted, and the trust hash covers the 
 new review: `/hooks` in the Codex TUI, or `codex-trust.py` (lists the handoff hooks; `--yes` records their current
 hashes through `codex app-server`). Hooks are loaded when a session starts: running sessions keep the old set.
 Upgrade: `codex plugin marketplace upgrade claude-handoff` (git sources), `codex plugin add handoff@claude-handoff`, trust.
+Check that the installed copy is current: `ls ~/.codex/plugins/cache/claude-handoff/handoff/` names the version.
 
 Configuration: Codex plugins have no userConfig, so the keys from "Configuration" go in `~/.codex/handoff.conf`
 (`KEY=VALUE`, `#` comments; `HANDOFF_CONF` overrides the path), per project in `.claude/handoff/codex.conf`; env
@@ -339,6 +359,9 @@ Codex auto-compacts at about 90% of the model window (seen at 434k of 475k); the
 `model_auto_compact_token_limit` in `~/.codex/config.toml` moves Codex's own limit if needed.
 
 ## Manual handoff (`/handoff:now`)
+
+Codex: the same, as `$handoff:now [model] [effort] [note]` (see [Codex](#codex-openai)); Codex models by catalog slug
+(`gpt-6.2-sol`, `codex/gpt-6.2-sol`) or your t3ctl `modelAliases`.
 
 Two cases the threshold does not cover: you want to hand off early (a natural break, a long context that is still
 under the limit), or you want the rest of the work to run on another model or effort in the same T3 thread (e.g.
@@ -399,8 +422,8 @@ What happens:
 
 1. `UserPromptSubmit` sees `/handoff:now` (see the rule above), arms `state/manual/<sid>.json` and gives this turn the writing request
    (document path + sections) as context. With a model or effort under the T3 layer it first checks them with
-   `t3ctl models` against the thread's current provider: an unknown model, a model of another provider (the fresh
-   session resumes through `/handoff:resume`, a Claude skill) or an effort the model does not offer blocks the
+   `t3ctl models` against the thread's current provider: an unknown model, a model of another provider (a handoff
+   keeps the agent: Claude resumes through `/handoff:resume`, Codex gets the document inline) or an effort the model does not offer blocks the
    message (zero tokens, the reason is shown). When the list cannot be read, the values go through unchecked and T3
    checks them at the send. A deferred handoff (`T3_DEFER`) armed for the session is replaced.
 2. Claude writes the document in that turn (`/handoff:now` is a skill that tells it to follow the note and stop; after
@@ -413,10 +436,13 @@ What happens:
    model and effort on the thread for later turns. Without the T3 layer: `Type /clear, then /handoff:resume`; a model
    or effort is dropped with a warning (pick them with `/model` after the `/clear`).
 
-Refused while a T3 handoff of the session is already scheduled and pending. Claude only for now (Codex: no
-`/handoff:now`). Tests: `tests/manual_test.sh` (also the request/mention rule), `tests/skills_test.sh` (`/handoff:status`
-commands exit 0 with missing dirs and outside T3), plus `tests/t3_test.sh` (N: fresh session with `-m/-e` and the note;
-N2: model resolution).
+Refused while a T3 handoff of the session is already scheduled and pending. Codex (since 0.13): `$handoff:now` (or
+`/handoff:now` typed as text) arms in `codex-userprompt.sh` under the same request/mention rules, `codex-stop.sh` stages
+and sends the document inline as the fresh session's first message with `-m/-e` and the note appended; the thread (no
+`T3CODE_THREAD_ID` under Codex) comes from T3's db by the session id, for the model check too. Without the T3 layer:
+`/new`, then `$handoff:resume`. Tests: `tests/manual_test.sh` (also the request/mention rule, and Codex),
+`tests/skills_test.sh` (`/handoff:status` commands exit 0 with missing dirs and outside T3), plus `tests/t3_test.sh` (N:
+fresh session with `-m/-e` and the note; N2: model resolution; N3: Codex model resolution and fresh send).
 
 Verified live (2026-11-27, T3 Code 0.1.12, Claude Code 2.1.332, t3ctl 0.8.0): a thread on Opus/high got
 `/handoff:now sonnet low then append …`; `UserPromptSubmit` received the raw `/handoff:now …` text and its

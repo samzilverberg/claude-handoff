@@ -43,7 +43,7 @@ case "$1 $2" in
   "--version ") echo "${T3_FAKE_CTL_VERSION-0.8.0}"; exit 0;;
   "projects ") echo "[{\"id\":\"P1\",\"workspaceRoot\":\"$T3_FAKE_ROOT\"}]"; exit 0;;
   "threads list") id="${4:-}"; st=idle; [ "$id" = "${T3_FAKE_MISSING:-}" ] && st=missing
-                  echo "[{\"id\":\"$id\",\"modelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5-5\"},\"status\":\"$st\",\"title\":\"Title of $id\",\"projectId\":\"P1\",\"worktreePath\":\"${T3_FAKE_WT:-$T3_FAKE_ROOT}\"}]"; exit 0;;
+                  echo "[{\"id\":\"$id\",\"modelSelection\":{\"instanceId\":\"${T3_FAKE_SEL_I:-claudeAgent}\",\"model\":\"${T3_FAKE_SEL_M:-claude-opus-5-5}\"},\"status\":\"$st\",\"title\":\"Title of $id\",\"projectId\":\"P1\",\"worktreePath\":\"${T3_FAKE_WT:-$T3_FAKE_ROOT}\"}]"; exit 0;;
   "threads wait") exit 0;;
   "models ") echo '[{"instanceId":"claudeAgent","provider":"Claude","model":"claude-opus-5-5","aliases":"opus,opus-5.5","effort":"low|medium*|high|xhigh|max"},
                     {"instanceId":"claudeAgent","provider":"Claude","model":"claude-sonnet-5-5","aliases":"sonnet,sonnet-5.5","effort":"low|medium*|high"},
@@ -303,6 +303,20 @@ mres opus-4.9 "" | grep -q '^error: unknown model "opus-4.9"' && ok "N2: missing
 mres sonnet-4.5 "" | grep -q '^error: unknown model "sonnet-4.5"' && ok "N2: sonnet-4.5 unknown" || bad "N2: sonnet-4.5" "$(mres sonnet-4.5 "")"
 mres opus3 "" | grep -q '^error: unknown model "opus3"' && ok "N2: missing series is unknown" || bad "N2: opus3" "$(mres opus3 "")"
 [ "$(mres claude-haiku-4-5 xhigh)" = "ok claudeAgent/claude-haiku-4-5 xhigh" ] && ok "N2: model without an effort list: effort left to T3" || bad "N2: no list" "$(mres claude-haiku-4-5 xhigh)"
+
+# --- N3. Codex: model resolution without T3CODE_THREAD_ID (thread from the db by session id); -m/-e on the fresh send ---
+v2row THREADX CODEXSID
+xres() { env -u T3CODE_THREAD_ID HANDOFF_AGENT=codex T3_FAKE_SEL_I=codex T3_FAKE_SEL_M=gpt-6.2-sol T3CTL_CONFIG_DIR="$TMP/t3cfg" bash "$SCR/t3.sh" "$TMP" "$LOG" CODEXSID model "$1" "$2"; }
+[ "$(xres gpt-6.2-sol high)" = "ok codex/gpt-6.2-sol high" ] && ok "N3: codex model resolved on the codex thread" || bad "N3: codex model" "$(xres gpt-6.2-sol high)"
+[ "$(xres gpt_6.2_sol "")" = "ok codex/gpt-6.2-sol -" ] && ok "N3: codex slug normalized" || bad "N3: codex norm" "$(xres gpt_6.2_sol "")"
+xres "" max | grep -q '^error: effort "max" is not offered by gpt-6.2-sol' && ok "N3: effort checked against the codex thread's model" || bad "N3: codex effort" "$(xres "" max)"
+xres sonnet "" | grep -q "^error: claude-sonnet-5-5 runs on provider Claude, this thread on codex" && ok "N3: claude model refused on a codex thread" || bad "N3: provider" "$(xres sonnet "")"
+reset_fake; rm -f "$T3_FAKE_LIVE"; echo "# doc" > "$TMP/codex-doc.md"; echo "the note" > "$TMP/codex-note.txt"
+R="$(env -u T3CODE_THREAD_ID HANDOFF_AGENT=codex HANDOFF_FRESH_MODEL=codex/gpt-6.2-sol HANDOFF_FRESH_EFFORT=high HANDOFF_RESUME_ARGS="$TMP/codex-note.txt" bash "$SCR/t3.sh" "$TMP" "$LOG" CODEXSID clear "$TMP/codex-doc.md")"
+echo "$R" | grep -q "document sent as a fresh session, model codex/gpt-6.2-sol effort high" && ok "N3: codex handoff scheduled with model/effort" || bad "N3: codex schedule" "$R"
+wait_for "codex handoff of THREADX to fresh session" "$LOG" 8 && ok "N3: codex fresh session recorded" || bad "N3: codex fresh" "$(grep '\[t3\]' "$LOG" | tail -3)"
+grep -q "threads send THREADX --fresh -m codex/gpt-6.2-sol -e high --stdin" "$T3_FAKE_LOG" && ok "N3: codex fresh send carries -m/-e" || bad "N3: codex -m/-e" "$(grep 'threads send THREADX' "$T3_FAKE_LOG")"
+grep -q "the note" "$T3_FAKE_LOG.sent" && ok "N3: note appended to the inline document" || bad "N3: note" "$(tail -5 "$T3_FAKE_LOG.sent")"
 
 # --- O. fresh send refused while background work runs: retried, then named ---------------------------------------
 v2row THREADG SIDG; export T3CODE_THREAD_ID=THREADG
