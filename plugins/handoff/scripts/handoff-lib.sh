@@ -352,6 +352,59 @@ effort_word() {
   esac
 }
 is_manual_prompt() { case "$1" in "/handoff:now"|"/handoff:now "*|"/handoff:now"$'\n'*|"/handoff:now"$'\t'*) return 0;; esac; return 1; }
+# manual_find <prompt>: is /handoff:now in this prompt a request? Sets MF_KIND, MF_ARGS (the text after the command, its
+# arguments as at the start of a message) and MF_WHY (why a mention is not a request).
+#  start    the message starts with it (is_manual_prompt; unchanged since 0.11.0, the skill runs too)
+#  line     a line starts with it (after other text: "fix the test\n/handoff:now sonnet")
+#  inline   mid-line, at the start of a sentence or clause ("Done. /handoff:now", "fix x, then /handoff:now") or right
+#           after a request phrase: optional verb do/run/use/trigger/invoke/call/send/type/start/execute/issue + article,
+#           or then/also/finally/lastly/afterwards/after that/when done/once done/please/pls/and/now
+#           ("sure. also do a /handoff:now", "can you also do a /handoff:now")
+#  mention  anywhere else: a question (a ? in its sentence after the command, or a sentence opening with why/what/how/
+#           did/does/is/…), another word before it ("the /handoff:now command"), or more than one occurrence (pasted
+#           docs/logs). Not armed; the user is told (manual_warn).
+#  none     no standalone /handoff:now outside code: fenced blocks, `inline code`, > quoted lines and <tag>…</tag>
+#           blocks are ignored, as is /handoff:now inside a word or path (/handoff:nowhere, ~/handoff:now).
+# A request after other text (line, inline) is handled after that text: Claude does the rest of the message first.
+MF_JQ='def blank: gsub("[^\n]"; "\u0001");
+def mask: gsub("(?<m>```[\\s\\S]*?(?:```|\\z))"; .m | blank) | gsub("(?<m>~~~[\\s\\S]*?(?:~~~|\\z))"; .m | blank)
+  | gsub("(?<m>`[^`\n]*`)"; .m | blank) | gsub("(?<m>(?:\\A|(?<=\\n))[ \\t]*>[^\\n]*)"; .m | blank)
+  | gsub("(?<m><(?<t>[A-Za-z][\\w:-]*)[^>\\n]*>[\\s\\S]*?</\\k<t>>)"; .m | blank);
+def q: "it reads as a question";
+($p | mask) as $m
+| [$m | match("(?:\\A|(?<=[\\s(\"'"'"']))/handoff:now(?![\\w:/\\-])"; "g") | .offset] as $os
+| if ($os | length) == 0 then {k: "none", a: "", w: ""}
+  elif ($os | length) > 1 then {k: "mention", a: "", w: "it appears \($os | length) times"}
+  else $os[0] as $o | ($m[$o + 12:]) as $rest
+    | ($m[0:$o] | split("\n") | last // "") as $line
+    | ($rest | split("\n") | .[0] // "" | sub("[.!](?=\\s|\\z)[\\s\\S]*\\z"; "")) as $after
+    | ($line | ascii_downcase | sub("\\A[\\s\\S]*[.!?;](?=\\s)"; "") | gsub("\\s+"; " ") | sub("\\A "; "") | sub(" \\z"; "")) as $sent
+    | ($sent | sub("\\A[\\s\\S]*,(?= |\\z)"; "") | sub("\\A "; "")) as $clause
+    | ($p[$o + 12:] | sub("\\A[.,;:!)]+"; "")) as $args
+    | if ($line | test("\\A[ \\t]*\\z")) and ($rest | test("\\A(?:\\s|\\z)")) then {k: "line", a: $args, w: ""}
+      elif ($after | test("\\?")) then {k: "mention", a: "", w: q}
+      elif ($rest | test("\\A(?:[\\s.,;!)]|\\z)") | not) then {k: "mention", a: "", w: "it is not followed by a space"}
+      elif ($sent | test("\\A(?:why|what|how|where|who|which|whose|did|didn.t|does|doesn.t|is|isn.t|was|wasn.t|were|weren.t|has|hasn.t|have|haven.t|do you|do i|do we|don.t)\\b")) then {k: "mention", a: "", w: q}
+      elif $clause == "" or ($clause | test("(?:\\A| )(?:(?:do|run|use|trigger|invoke|call|send|type|start|execute|issue)(?: (?:a|an|the))?|then|also|finally|lastly|afterwards|after that|when done|once done|please|pls|and|now)\\z")) then {k: "inline", a: $args, w: ""}
+      else {k: "mention", a: "", w: "it is not at the start of a line or sentence, nor right after a request such as \"then\" or \"also do a\""}
+      end
+  end'
+manual_find() {
+  MF_KIND=none; MF_ARGS=""; MF_WHY=""
+  if is_manual_prompt "$1"; then MF_KIND=start; MF_ARGS="${1#/handoff:now}"; return 0; fi
+  case "$1" in *"/handoff:now"*) ;; *) return 0;; esac
+  local r; r="$(jq -nc --arg p "$1" "$MF_JQ" 2>/dev/null)" || return 0
+  MF_KIND="$(jq -r '.k // "none"' <<<"$r")"; MF_ARGS="$(jq -r '.a // ""' <<<"$r"; printf x)"; MF_ARGS="${MF_ARGS%?x}"
+  MF_WHY="$(jq -r '.w // ""' <<<"$r")"
+}
+# manual_warn <why>: UserPromptSubmit output for a /handoff:now mention that is not read as a request: nothing armed,
+# the user is told why (systemMessage) and Claude knows it (additionalContext), instead of a silent skip.
+manual_warn() {
+  log manual "mention, not armed: $1"
+  jq -nc --arg m "Handoff plugin: /handoff:now in this message was not taken as a request ($1), so no handoff is armed. To hand off, start the message or a line with /handoff:now, or write it as \"… then /handoff:now\"." \
+    --arg c "Handoff plugin: the user's message contains /handoff:now, but $1, so it was read as a mention and no handoff is armed (the user was told). Do not write a handoff document. If the user does want a handoff, tell them in one line to send /handoff:now at the start of a message or line (or \"… then /handoff:now\")." \
+    '{systemMessage:$m, hookSpecificOutput:{hookEventName:"UserPromptSubmit", additionalContext:$c}}'
+}
 is_manual() { [ -f "$MANUAL_DIR/$1.json" ]; }
 manual_get() { local f="$MANUAL_DIR/$1.json"; [ -f "$f" ] && jq -r --arg k "$2" '.[$k] // empty' "$f" 2>/dev/null; return 0; }
 manual_done() { [ -f "$MANUAL_DIR/$1.json" ] && log manual "done sid=$1 (${2:-})"; rm -f "$MANUAL_DIR/$1.json"; }
@@ -393,12 +446,13 @@ manual_parse() {
   MP_NOTE="$(printf '%s' "$rest" | sed -e '1s/^[[:space:]]*//' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')"
   MP_NOTE="${MP_NOTE%"${MP_NOTE##*[![:space:]]}"}"
 }
-# manual_arm <sid> <prompt>: UserPromptSubmit of `/handoff:now …`. Prints the hook output: the writing request as
-# additionalContext, or a block when the handoff cannot be armed (bad model/effort, one already under way).
+# manual_arm <sid> <args> [kind]: UserPromptSubmit of a /handoff:now request (manual_find: args = the text after the
+# command, kind = start|line|inline). Prints the hook output: the writing request as additionalContext, or a block when
+# the handoff cannot be armed (bad model/effort, one already under way). line/inline: the rest of the message runs first.
 manual_arm() {
-  local sid="$1" key doc R m e warn="" what req desc st
+  local sid="$1" kind="${3:-start}" key doc R m e warn="" what req desc st
   key="$(session_key "$sid")"; doc="$HANDOFF_DIR/sessions/$key.md"
-  manual_parse "${2#/handoff:now}"; m="$MP_MODEL"; e="$MP_EFFORT"
+  manual_parse "$2"; m="$MP_MODEL"; e="$MP_EFFORT"
   # a T3 handoff of this session already scheduled and not finished: nothing to arm
   st="$(cat "$HANDOFF_DIR/state/$sid.t3clear" 2>/dev/null)"
   if [ "$(state_get "$key" t3_clear)" = 1 ] && { [ "$st" = pending ] || case "$st" in pending:*) true;; *) false;; esac; }; then
@@ -428,14 +482,19 @@ manual_arm() {
   [ -n "$MP_NOTE" ] && printf '%s\n\n%s\n' "The user wrote this note when they handed the previous context off (/handoff:now); take it into account before the document's Next steps:" "$MP_NOTE" > "$HANDOFF_DIR/state/$sid.manual-note.txt"
   jq -nc --argjson at "$(now)" --arg m "$m" --arg e "$e" --arg n "$MP_NOTE" '{at:$at, model:$m, effort:$e, note:$n}' > "$MANUAL_DIR/$sid.json"
   desc="$(manual_desc "$sid")"
-  log manual "armed sid=$sid$desc${MP_NOTE:+ note=${#MP_NOTE} chars}"
+  log manual "armed sid=$sid ($kind)$desc${MP_NOTE:+ note=${#MP_NOTE} chars}"
   if [ -s "$doc" ]; then what="Rewrite the handoff document $doc with the Write tool (it exists from earlier: overwrite it even if it looks current) so every section reflects the current state; Standing instructions and Decisions log are append-only."
   else what="Write the handoff document with the Write tool to $doc."; fi
   local on="" nt=""
   [ -n "$desc" ] && { on="${desc# (}"; on=", to continue with ${on%)}"; }
   [ -n "$MP_NOTE" ] && nt=" The user's note for the next context (the plugin passes it on too; reflect it in Next steps): <note>${MP_NOTE}</note>."
-  req="The user asked to hand this conversation off now (/handoff:now)${on}: it continues in a fresh context that sees only the repo and a handoff document. Do not continue the task in this context.${nt} ${what} ${SECTIONS} Then stop."
+  local first="" cont="Do not continue the task in this context." after="" when="in this turn"
+  if [ "$kind" != start ]; then
+    first="First do the rest of what this message asks (everything before /handoff:now; the text after it is the command's arguments), in this turn. Then, before the turn ends: "
+    cont="Do not start further work after that."; after=", after the other requests of the same message"; when="at the end of this turn, after the rest of your message"
+  fi
+  req="The user asked to hand this conversation off now (/handoff:now${after})${on}: it continues in a fresh context that sees only the repo and a handoff document. ${cont}${nt} ${first}${what} ${SECTIONS} Then stop."
   local shown=""; [ -n "$MP_NOTE" ] && { shown="$(printf '%s' "$MP_NOTE" | tr '\n' ' ' | cut -c1-80)"; [ ${#MP_NOTE} -gt 80 ] && shown="$shown…"; shown=" Note for the next context: \"$shown\"."; }
-  jq -nc --arg m "Handoff plugin: manual handoff armed${desc}.${shown} Claude writes the handoff document in this turn, then $( [ "$(cfg T3_AUTOCLEAR false)" = true ] && echo "the thread continues in a fresh session" || echo "type /clear, then /handoff:resume").${warn}" --arg c "$req" \
+  jq -nc --arg m "Handoff plugin: manual handoff armed${desc}.${shown} Claude writes the handoff document ${when}, then $( [ "$(cfg T3_AUTOCLEAR false)" = true ] && echo "the thread continues in a fresh session" || echo "type /clear, then /handoff:resume").${warn}" --arg c "$req" \
     '{systemMessage:$m, hookSpecificOutput:{hookEventName:"UserPromptSubmit", additionalContext:$c}}'
 }

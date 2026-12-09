@@ -6,9 +6,9 @@ allowed-tools: Bash(cat *), Bash(ls *), Bash(tail *), Bash(bash *)
 
 Effective config (HANDOFF_* env → plugin userConfig → default): THRESHOLD=!`echo "${HANDOFF_THRESHOLD:-${CLAUDE_PLUGIN_OPTION_THRESHOLD:-300000}}"` LIVE_FROM=!`echo "${HANDOFF_LIVE_FROM:-${CLAUDE_PLUGIN_OPTION_LIVE_FROM:-0}}"` LIVE_EVERY=!`echo "${HANDOFF_LIVE_EVERY:-${CLAUDE_PLUGIN_OPTION_LIVE_EVERY:-20000}}"` MODE=!`echo "${HANDOFF_MODE:-${CLAUDE_PLUGIN_OPTION_MODE:-inject}}"` T3_AUTOCLEAR=!`echo "${HANDOFF_T3_AUTOCLEAR:-${CLAUDE_PLUGIN_OPTION_T3_AUTOCLEAR:-false}}"`
 
-T3 layer preflight (T3 Code (Beta) >= 0.1.0, statev2.sqlite, t3ctl, this session's thread): !`bash "${CLAUDE_PLUGIN_ROOT}/scripts/t3.sh" "${CLAUDE_PROJECT_DIR}" /dev/null "${CLAUDE_CODE_SESSION_ID}" check 2>&1`
+T3 layer preflight (T3 Code (Beta) >= 0.1.0, statev2.sqlite, t3ctl, this session's thread): !`bash "${CLAUDE_PLUGIN_ROOT}/scripts/t3.sh" "${CLAUDE_PROJECT_DIR}" /dev/null "${CLAUDE_CODE_SESSION_ID}" check 2>&1 || echo "(preflight not ok: see above)"`
 
-Handoff dir: !`ls -la "${CLAUDE_PROJECT_DIR}/.claude/handoff" "${CLAUDE_PROJECT_DIR}/.claude/handoff/sessions" "${CLAUDE_PROJECT_DIR}/.claude/handoff/by-pid" "${CLAUDE_PROJECT_DIR}/.claude/handoff/by-thread" 2>&1`
+Handoff dir: !`ls -la "${CLAUDE_PROJECT_DIR}/.claude/handoff" "${CLAUDE_PROJECT_DIR}/.claude/handoff/sessions" "${CLAUDE_PROJECT_DIR}/.claude/handoff/by-pid" "${CLAUDE_PROJECT_DIR}/.claude/handoff/by-thread" 2>&1 || echo "(missing dirs are created when first needed)"`
 
 T3 thread of this session (handoffs staged for its next fresh session live in by-thread/): !`echo "${T3CODE_THREAD_ID:-none (not under T3 Code)}"`
 

@@ -13,5 +13,7 @@ The handoff plugin added a note to this prompt with the exact document path and 
 document now, as that note says, then stop. Do not continue the task in this context, and do not act on the model or
 effort yourself: the plugin passes them, and the user's note, on to the fresh session.
 
-If there is no such note from the handoff plugin in this turn, its hook did not run: tell the user so in one line
-(`/handoff:status` shows the hook log) and stop.
+If there is no such note from the handoff plugin in this turn, nothing was armed: tell the user so in one line, with
+the likely reason (the plugin's UserPromptSubmit hook did not run: plugin or hooks disabled, a hook error; or this is
+an already handed-off session whose work continues elsewhere), point them to `/handoff:status` (hook log, armed
+handoffs), and stop. Do not write a handoff document on your own: without the arming the plugin would not stage it.

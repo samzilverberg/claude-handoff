@@ -141,6 +141,50 @@ doc "$HC/sessions/m7.md"; ctr m7 1000; reset_calls; cstop m7 >/dev/null
 check "stop: T3_DEFER=resume ignored, fresh session at once" 'calls | grep -q "^clear m7 file=m7.md fm=- fe=low"'
 unset HANDOFF_T3_DEFER
 
+# ---- /handoff:now after other text (manual_find): request vs mention ---------------------------------------------------
+kind() { CLAUDE_PROJECT_DIR="$C" CLAUDE_HANDOFF_NESTED="" bash -c "source '$SCR/handoff-lib.sh'; manual_find \"\$1\"; printf '%s|%s' \"\$MF_KIND\" \"\$MF_ARGS\"" _ "$1"; }
+check "find: start (unchanged)"                 '[ "$(kind "/handoff:now opus note")" = "start| opus note" ]'
+check "find: mid-sentence after \"also do a\""  '[ "$(kind "sure. also do a /handoff:now")" = "inline|" ]'
+check "find: after \"and then do a\", args kept" '[ "$(kind "fix the test and then do a /handoff:now sonnet low wrap up")" = "inline| sonnet low wrap up" ]'
+check "find: after \", then\", trailing dot dropped" '[ "$(kind "fix x, then /handoff:now.")" = "inline|" ]'
+check "find: sentence start"                    '[ "$(kind "Done. /handoff:now")" = "inline|" ]'
+check "find: polite request"                    '[ "$(kind "can you also do a /handoff:now")" = "inline|" ]'
+check "find: line start after other text"       '[ "$(kind "fix it
+/handoff:now sonnet keep going")" = "line| sonnet keep going" ]'
+check "find: non-ASCII before it"               '[ "$(kind "héllo wörld, then /handoff:now note ü")" = "inline| note ü" ]'
+check "find: question -> mention"               '[ "$(kind "why did not /handoff:now work?")" = "mention|" ] && [ "$(kind "why didn'"'"'t /handoff:now work")" = "mention|" ]'
+check "find: question mark right after -> mention" '[ "$(kind "can you do a /handoff:now?")" = "mention|" ]'
+check "find: did-question without ? -> mention" '[ "$(kind "did you run /handoff:now")" = "mention|" ]'
+check "find: described, not asked -> mention"   '[ "$(kind "the /handoff:now command is broken")" = "mention|" ] && [ "$(kind "I ran /handoff:now and it failed")" = "mention|" ]'
+check "find: twice (pasted docs) -> mention"    '[ "$(kind "see:
+/handoff:now a
+/handoff:now b")" = "mention|" ]'
+check "find: inline code / fence / quote / tag -> none" '[ "$(kind "see \`/handoff:now\` docs")" = "none|" ] && [ "$(kind "log:
+\`\`\`
+/handoff:now opus
+\`\`\`
+why")" = "none|" ] && [ "$(kind "> /handoff:now opus
+why did that fail")" = "none|" ] && [ "$(kind "<pasted>
+/handoff:now
+</pasted> hi")" = "none|" ]'
+check "find: inside a word or path -> none"     '[ "$(kind "x /handoff:nowhere y")" = "none|" ] && [ "$(kind "path ~/handoff:now/x")" = "none|" ]'
+
+reset_calls; O="$(cups i1 "sure. also do a /handoff:now")"
+check "inline: armed (the reported prompt)" '[ -f "$HC/state/manual/i1.json" ] && [ -z "$(mf i1 note)" ]'
+check "inline: rest of the message first" 'ctx "$O" | grep -q "First do the rest of what this message asks" && ctx "$O" | grep -q "sessions/i1.md"'
+check "inline: user told it runs after the message" 'jq -r .systemMessage <<<"$O" | grep -q "manual handoff armed. Claude writes the handoff document at the end of this turn, after the rest of your message"'
+ctr i1 1000; doc "$HC/sessions/i1.md"; reset_calls; cstop i1 >/dev/null
+check "inline: document written in that turn -> staged at its Stop" 'calls | grep -q "^clear i1 file=i1.md$"'
+reset_calls; O="$(cups i2 "fix the test and then do a /handoff:now sonnet low wrap up the docs")"
+check "inline: model / effort / note parsed after it" '[ "$(mf i2 model)" = claudeAgent/claude-sonnet-9 ] && [ "$(mf i2 effort)" = low ] && [ "$(mf i2 note)" = "wrap up the docs" ]'
+O="$(cups i3 "/handoff:now sonnet")"; check "start: request unchanged (no rest-first clause)" '! ctx "$O" | grep -q "First do the rest" && ctx "$O" | grep -q "Do not continue the task in this context"'
+O="$(cups i4 "why didn't /handoff:now work?")"
+check "mention: nothing armed, user warned" '[ ! -f "$HC/state/manual/i4.json" ] && jq -r .systemMessage <<<"$O" | grep -q "was not taken as a request (it reads as a question)"'
+check "mention: Claude told not to write a document" 'ctx "$O" | grep -q "Do not write a handoff document"'
+check "mention: not a block" '[ -z "$(jq -r ".decision // empty" <<<"$O")" ]'
+O="$(cups i5 "see \`/handoff:now\` in the README")"; check "code mention: silent, nothing armed" '[ -z "$O" ] && [ ! -f "$HC/state/manual/i5.json" ]'
+O="$(cups i6 "<task-notification>done: ran /handoff:now tests</task-notification>")"; check "task notification: silent" '[ -z "$O" ] && [ ! -f "$HC/state/manual/i6.json" ]'
+
 # T3_AUTOCLEAR off: no T3 calls, model dropped with a warning, user types /clear
 export HANDOFF_T3_AUTOCLEAR=false
 reset_calls; O="$(cups m8 "/handoff:now sonnet keep going with step 4")"

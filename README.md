@@ -7,7 +7,8 @@ that crosses a context threshold: Claude writes a structured handoff document it
 threshold. Verified against Claude Code 2.1.263 with 18 driven test sessions plus real long sessions.
 
 **Manual handoff** (since 0.11): `/handoff:now [model] [effort] [note]` hands off right away, below the threshold;
-under T3 Code it can continue the same thread on another model or effort. See [Manual handoff](#manual-handoff-handoffnow).
+under T3 Code it can continue the same thread on another model or effort. Since 0.11.1 it also works after other text
+(`sure. also do a /handoff:now`: the rest of the message runs first). See [Manual handoff](#manual-handoff-handoffnow).
 
 **OpenAI Codex** is supported too (since 0.8, same plugin dir, separate hooks): Codex writes the same document at the
 threshold, and under T3 Code the thread continues from it in a fresh Codex session automatically. See
@@ -410,15 +411,37 @@ version: `/handoff:now opus 3 tests left` is blocked as `opus-3`; write `/handof
 `claude-opus-4-8`, `sonnet` to `claude-sonnet-4-6`). The resolved `<instance>/<model>` is what gets sent. A user alias
 that does not look like a model name needs `-m` (`/handoff:now -m quick`).
 
+**After other text** (since 0.11.1): `/handoff:now` also counts when it is not the first thing in the message, and the
+rest of the message runs first: `sure. also do a /handoff:now` does what "sure" agrees to, then writes the handoff
+document in the same turn. Everything after `/handoff:now` is still its arguments (`fix the test, then /handoff:now
+sonnet low wrap up the docs`). Only a request arms it; a message that merely mentions the command gets a one-line
+notice that nothing was armed (0.11.0 skipped it silently). The rule (`manual_find` in `handoff-lib.sh`):
+
+| `/handoff:now` … | Example | Result |
+| --- | --- | --- |
+| starts the message | `/handoff:now opus` | armed, as in 0.11.0 (the skill runs too) |
+| starts a line | `fix it`⏎`/handoff:now sonnet` | armed, after the text before it |
+| starts a sentence or clause, or follows a request phrase: `do`/`run`/`use`/`trigger`/`invoke`/`call`/`send`/`type`/`start`/`execute`/`issue` (+ `a`/`an`/`the`), or `then`/`also`/`finally`/`lastly`/`afterwards`/`after that`/`when done`/`once done`/`please`/`pls`/`and`/`now` | `Done. /handoff:now`, `fix x, then /handoff:now`, `can you also do a /handoff:now` | armed, after the rest of the message |
+| in a question: a `?` after it in its sentence, or a sentence opening with why/what/how/where/who/which/did/does/is/was/were/has/have/do you/don't | `why didn't /handoff:now work?`, `did you run /handoff:now` | not armed, notice |
+| after any other word | `the /handoff:now command is broken`, `I ran /handoff:now` | not armed, notice |
+| more than once (pasted docs or logs) | | not armed, notice |
+| in a code fence, `` `inline code` ``, a `>` quoted line or a `<tag>…</tag>` block, or inside a word or path (`/handoff:nowhere`, `~/handoff:now`) | | ignored, no notice |
+
+Only a message that starts with `/handoff:now` runs the `now` skill; after other text the hook's note is Claude's only
+instruction (it asks for the rest of the message first, then the document). The `Stop` hook is the same either way: the
+document must be written after the arming, else it asks for it (max 2). Pasted text that is not fenced can still arm
+it when a line of it starts with `/handoff:now` and the command appears only once in the message; fence pasted logs.
+
 What happens:
 
-1. `UserPromptSubmit` sees `/handoff:now`, arms `state/manual/<sid>.json` and gives this turn the writing request
+1. `UserPromptSubmit` sees `/handoff:now` (see the rule above), arms `state/manual/<sid>.json` and gives this turn the writing request
    (document path + sections) as context. With a model or effort under the T3 layer it first checks them with
    `t3ctl models` against the thread's current provider: an unknown model, a model of another provider (the fresh
    session resumes through `/handoff:resume`, a Claude skill) or an effort the model does not offer blocks the
    message (zero tokens, the reason is shown). When the list cannot be read, the values go through unchecked and T3
    checks them at the send. A deferred handoff (`T3_DEFER`) armed for the session is replaced.
-2. Claude writes the document in that turn (`/handoff:now` is a skill that tells it to follow the note and stop).
+2. Claude writes the document in that turn (`/handoff:now` is a skill that tells it to follow the note and stop; after
+   other text, the note alone asks for the rest of the message first).
 3. The `Stop` hook treats the session as past the threshold, whatever its size: no loop guard, no deferral. A document
    older than the arming does not count (an earlier running copy must be rewritten); otherwise the usual rules hold:
    missing sections asked for (max 2), document checks, staging.
@@ -428,7 +451,8 @@ What happens:
    or effort is dropped with a warning (pick them with `/model` after the `/clear`).
 
 Refused while a T3 handoff of the session is already scheduled and pending. Claude only for now (Codex: no
-`/handoff:now`). Tests: `tests/manual_test.sh`, plus `tests/t3_test.sh` (N: fresh session with `-m/-e` and the note;
+`/handoff:now`). Tests: `tests/manual_test.sh` (also the request/mention rule), `tests/skills_test.sh` (`/handoff:status`
+commands exit 0 with missing dirs and outside T3), plus `tests/t3_test.sh` (N: fresh session with `-m/-e` and the note;
 N2: model resolution).
 
 Verified live (2026-11-27, T3 Code 0.1.12, Claude Code 2.1.332, t3ctl 0.8.0): a thread on Opus/high got
