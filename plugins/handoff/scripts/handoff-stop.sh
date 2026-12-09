@@ -10,8 +10,7 @@ T="$(jq -r .transcript_path <<<"$IN")"; SID="$(jq -r .session_id <<<"$IN")"
 ACTIVE="$(jq -r '.stop_hook_active // false' <<<"$IN")"
 CTX="$(context_tokens "$T")"; CTX="${CTX:-0}"
 THR="$(cfg THRESHOLD 300000)"; LIVE_FROM="$(cfg LIVE_FROM 0)"; LIVE_EVERY="$(cfg LIVE_EVERY 20000)"
-KEY="$(session_key "$SID")"   # = SID, except post-/clear sessions under the T3 layer (see session_key)
-F="$HANDOFF_DIR/sessions/$KEY.md"
+F="$HANDOFF_DIR/sessions/$SID.md"
 log stop "ctx=$CTX thr=$THR live_from=$LIVE_FROM active=$ACTIVE sid=$SID"
 rm -f "$HANDOFF_DIR/by-session/$SID.md"   # first turn after a /clear done in-process: no later process adopts it
 # A tombstoned session was already /cleared and superseded; a resume of it is a stale zombie.
@@ -55,21 +54,21 @@ else HEAD="Handoff: context is ${CTX} tokens (limit ${THR})."; fi
 # threshold) hands off only after growing by LIVE_EVERY since that first Stop, unless a handoff is already under way
 # (final_written_ctx set). LOOP_GUARD=false turns it off. first_ctx is per session id.
 FIRST="$(state_get "$SID" first_ctx)"; [ -n "$FIRST" ] || { FIRST="$CTX"; state_set "$SID" first_ctx "$CTX"; }
-if [ -z "$MANUAL" ] && [ "$(cfg LOOP_GUARD true)" = true ] && [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ] && [ "$FIRST" -ge "$THR" ] && [ -z "$(state_get "$KEY" final_written_ctx)" ] && [ $((CTX - FIRST)) -lt "$LIVE_EVERY" ]; then
+if [ -z "$MANUAL" ] && [ "$(cfg LOOP_GUARD true)" = true ] && [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ] && [ "$FIRST" -ge "$THR" ] && [ -z "$(state_get "$SID" final_written_ctx)" ] && [ $((CTX - FIRST)) -lt "$LIVE_EVERY" ]; then
   log stop "ctx $CTX >= thr $THR but the session started at $FIRST (< $LIVE_EVERY growth): no handoff yet"
   exit 0
 fi
 
 # ---- final handoff at threshold (or asked for with /handoff:now)
 if [ -n "$MANUAL" ] || { [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ]; }; then
-  ATTEMPTS="$(state_get "$KEY" final_attempts)"; ATTEMPTS="${ATTEMPTS:-0}"
-  FINAL_AT="$(state_get "$KEY" final_written_ctx)"
+  ATTEMPTS="$(state_get "$SID" final_attempts)"; ATTEMPTS="${ATTEMPTS:-0}"
+  FINAL_AT="$(state_get "$SID" final_written_ctx)"
   MISSING=""; [ -s "$F" ] && MISSING="$(missing_sections "$F")"
   # Complete handoff exists but the user kept working without /clear: once the context grew by LIVE_EVERY since the
   # last write, ask for a refresh instead of restaging a stale document.
-  PUB_AT="$(state_get "$KEY" pub_ctx)"
+  PUB_AT="$(state_get "$SID" pub_ctx)"
   if [ -z "$MANUAL" ] && [ -s "$F" ] && [ -z "$MISSING" ] && [ -n "$PUB_AT" ] && [ "$ACTIVE" != "true" ] && [ $((CTX - PUB_AT)) -ge "$LIVE_EVERY" ]; then
-    state_set "$KEY" final_written_ctx "$CTX"
+    state_set "$SID" final_written_ctx "$CTX"
     emit_nudge "Handoff: context is ${CTX} tokens (limit ${THR}), ${LIVE_EVERY}+ tokens past the last handoff. Asking Claude to refresh the handoff document. Then /clear (under T3 Code with T3_AUTOCLEAR the plugin does that by itself)." \
                "The context window is at ${CTX} tokens, past the handoff limit of ${THR}, and the handoff document $F is out of date. Before stopping: update it so every section reflects the current state (overwrite with Write; Standing instructions and Decisions log are append-only, add new entries and re-tag old ones). ${SECTIONS} Then stop; do not continue the task."
     exit 0
@@ -77,16 +76,16 @@ if [ -n "$MANUAL" ] || { [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ]; }; then
   # ready: complete, and requested in this session (threshold) or written after /handoff:now armed it (manual)
   READY=""; if [ -n "$MANUAL" ]; then [ "$(mtime "$F")" -ge "$MAN_AT" ] && READY=1; else [ -n "$FINAL_AT" ] && READY=1; fi
   if [ -s "$F" ] && [ -z "$MISSING" ] && [ -n "$READY" ]; then
-    [ "$ACTIVE" = "true" ] && state_set "$KEY" final_written_ctx "$CTX"
+    [ "$ACTIVE" = "true" ] && state_set "$SID" final_written_ctx "$CTX"
     # document checks before the first staging (doc_problems: probable secrets, size): up to 2 fix requests, then
     # staged anyway with a warning
     DW=""
-    if [ "$(state_get "$KEY" t3_clear)" != "1" ]; then
+    if [ "$(state_get "$SID" t3_clear)" != "1" ]; then
       PROB="$(doc_problems "$F" "$THR")"
       if [ -n "$PROB" ]; then
-        FIX="$(state_get "$KEY" fix_attempts)"; FIX="${FIX:-0}"
+        FIX="$(state_get "$SID" fix_attempts)"; FIX="${FIX:-0}"
         if [ "$FIX" -lt 2 ]; then
-          state_set "$KEY" fix_attempts "$((FIX+1))"
+          state_set "$SID" fix_attempts "$((FIX+1))"
           emit_nudge "Handoff: the handoff document needs a fix before it is staged ($(cut -d. -f1 <<<"$PROB" | paste -sd ';' -))." \
                      "The handoff document $F is complete but cannot be staged as is: $(paste -sd ' ' - <<<"$PROB") Fix the file (overwrite it), keeping every section. Then stop; do not continue the task."
           exit 0
@@ -95,11 +94,11 @@ if [ -n "$MANUAL" ] || { [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ]; }; then
         log stop "staging despite: $(paste -sd ' ' - <<<"$PROB")"
       fi
     fi
-    publish "$F" "$SID"; note_publish "$KEY" "$F" "$CTX"
-    # T3 layer (t3.sh clear): /handoff:resume in a fresh session of this thread, or /clear + /handoff:resume. t3_clear
+    publish "$F" "$SID"; note_publish "$SID" "$F" "$CTX"
+    # T3 layer (t3.sh clear): /handoff:resume in a fresh session of this thread. t3_clear
     # latches only once scheduled; a skip (thread not resolved, t3ctl missing …) is retried on the next Stop.
     # Outcome: state/<sid>.t3clear.
-    if [ "$(cfg T3_AUTOCLEAR false)" = "true" ] && [ "$(state_get "$KEY" t3_clear)" = "1" ]; then
+    if [ "$(cfg T3_AUTOCLEAR false)" = "true" ] && [ "$(state_get "$SID" t3_clear)" = "1" ]; then
       RS="$(cat "$HANDOFF_DIR/state/$SID.t3clear" 2>/dev/null)"
       case "$RS" in
         failed:*) jq -nc --arg m "${HEAD}${DW} Handoff staged, but the automatic T3 handoff failed (${RS#failed:}). Type /clear, then /handoff:resume." '{systemMessage:$m}';;
@@ -115,10 +114,8 @@ if [ -n "$MANUAL" ] || { [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ]; }; then
       RA="$(pending_prompt "$SID")"; [ -n "$MANUAL" ] && [ -s "$HANDOFF_DIR/state/$SID.manual-note.txt" ] && RA="$HANDOFF_DIR/state/$SID.manual-note.txt"
       R="$(HANDOFF_RESUME_ARGS="$RA" HANDOFF_FRESH_MODEL="$(manual_get "$SID" model)" HANDOFF_FRESH_EFFORT="$(manual_get "$SID" effort)" bash "$T3SH" "$ROOT" "$LOG" "$SID" clear "$F")"
       case "$R" in
-        *"fresh session) scheduled"*) state_set "$KEY" t3_clear 1
+        *scheduled*) state_set "$SID" t3_clear 1
                      jq -nc --arg m "${HEAD}${DW} Handoff staged; once this turn ends the plugin sends /handoff:resume to this thread in a fresh session (T3 starts a new Claude session in the same thread). ${R}" '{systemMessage:$m}';;
-        *scheduled*) state_set "$KEY" t3_clear 1
-                     jq -nc --arg m "${HEAD}${DW} Handoff staged; once this turn ends the plugin sends /clear and /handoff:resume to this thread. ${R}" '{systemMessage:$m}';;
         *)           release_held_prompt "$SID" "automatic handoff skipped"
                      jq -nc --arg m "${HEAD}${DW} Handoff staged. Automatic T3 handoff skipped (${R:-no reason}); type /clear, then /handoff:resume." '{systemMessage:$m}';;
       esac
@@ -138,8 +135,8 @@ if [ -n "$MANUAL" ] || { [ "$THR" -gt 0 ] && [ "$CTX" -ge "$THR" ]; }; then
   # a request whose T3 nudge turn has not gone out yet (a background task's turn ran first) is not a new attempt: the
   # pending worker sends the refreshed text (t3.sh nudge does not queue a second turn)
   if nudge_pending "$SID"; then log stop "handoff request not delivered yet (nudge worker pending): text refreshed, not counted as a new request"
-  else state_set "$KEY" final_attempts "$((ATTEMPTS+1))"; fi
-  state_set "$KEY" final_written_ctx "$CTX"
+  else state_set "$SID" final_attempts "$((ATTEMPTS+1))"; fi
+  state_set "$SID" final_written_ctx "$CTX"
   if [ -s "$F" ] && [ -n "$MISSING" ]; then
     WHAT="The handoff document $F exists but is missing these sections: $(echo $MISSING | tr '\n' ', '). Add them (concrete content, not placeholders) and make sure the whole document reflects the current state."
   elif [ -s "$F" ]; then
@@ -161,9 +158,9 @@ fi
 
 # ---- live state (optional), only below the threshold
 if [ "$LIVE_FROM" -gt 0 ] && [ "$CTX" -ge "$LIVE_FROM" ] && [ "$ACTIVE" != "true" ]; then
-  LAST="$(state_get "$KEY" live_ctx)"; LAST="${LAST:-0}"
+  LAST="$(state_get "$SID" live_ctx)"; LAST="${LAST:-0}"
   if [ $((CTX - LAST)) -ge "$LIVE_EVERY" ]; then
-    state_set "$KEY" live_ctx "$CTX"
+    state_set "$SID" live_ctx "$CTX"
     if [ -s "$F" ]; then WHAT="Update the running handoff document $F so it reflects the current state (overwrite with Write). Standing instructions and Decisions log are append-only: add new entries, mark old ones superseded/reversed, never delete. Keep the other sections under ~100 lines."; else WHAT="Create a running handoff document with the Write tool at $F (other sections under ~100 lines; Standing instructions and Decisions log complete)."; fi
     emit_nudge "Handoff: context is ${CTX} tokens (live state from ${LIVE_FROM}). Asking Claude to update the running handoff." \
                "Context is at ${CTX} tokens. Before stopping: ${WHAT} ${SECTIONS} It is a working copy that a fresh context could resume from if this one is lost. Then stop."

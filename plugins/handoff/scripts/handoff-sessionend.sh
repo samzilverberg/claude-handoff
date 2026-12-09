@@ -12,7 +12,7 @@ if [ "$R" = "clear" ]; then
   # T3 Code 0.1.10: the hook was killed ~1 s into the nested summarizer, and SessionStart(clear) found no bridge.
   tombstone_set "$SID" "$CPID"
   echo "$SID" > "$HANDOFF_DIR/state/pid-cleared/$CPID"   # bridge for SessionStart(clear) to link the successor
-  F="$(session_handoff "$T" "$(session_key "$SID")" "sessionend-clear" "$(cfg MAX_AGE_SEC 86400)")" && publish "$F" "$SID"
+  F="$(session_handoff "$T" "$SID" "sessionend-clear" "$(cfg MAX_AGE_SEC 86400)")" && publish "$F" "$SID"
 else
   [ "$(owner_pid)" = "$CPID" ] && reset_current
 fi

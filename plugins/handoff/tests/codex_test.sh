@@ -78,8 +78,8 @@ check "T3 on, not a T3 host: block fallback" '[ "$(jq -r .decision <<<"$O")" = b
 check "T3 on, T3 unusable: reason in systemMessage" 'jq -r .systemMessage <<<"$O" | grep -q "T3 turn not used"'
 doc g; O="$(HANDOFF_T3_AUTOCLEAR=true stop g true)"
 check "T3 on, not a T3 host: handoff skipped with a reason" 'jq -r .systemMessage <<<"$O" | grep -q "Automatic T3 handoff skipped"'
-R="$(HANDOFF_AGENT=codex bash scripts/t3.sh "$PROJ" "$HD/hooks.log" g alias x)"
-check "t3.sh: alias refused for codex" 'grep -q "Claude only" <<<"$R"'
+echo hi > "$HD/p.txt"; R="$(HANDOFF_AGENT=codex bash scripts/t3.sh "$PROJ" "$HD/hooks.log" g recover "$HD/p.txt")"
+check "t3.sh: recover refused for codex" 'grep -q "Claude only" <<<"$R"'
 
 # 11. tombstoned session (handed off): inert
 mkdir -p "$HD/state/tombstones"; echo '{}' > "$HD/state/tombstones/h.json"; tok h 400000; O="$(stop h)"

@@ -34,10 +34,6 @@ cfg() {
 # state get/set per session (tiny json)
 state_get() { local f="$HANDOFF_DIR/state/$1.json"; [ -f "$f" ] && jq -r --arg k "$2" '.[$k] // empty' "$f" || true; }
 state_set() { local f="$HANDOFF_DIR/state/$1.json"; local cur='{}'; [ -f "$f" ] && cur="$(cat "$f")"; jq -c --arg k "$2" --arg v "$3" '.[$k]=$v' <<<"$cur" > "$f"; }
-# session_key <sid>: key for per-context-window state and the handoff doc. On T3 < 0.1.10 the T3 layer (t3.sh alias) maps every
-# post-/clear session of a thread to the Claude session id T3 resumes, so both carry over a T3 respawn that comes
-# back under that id. Elsewhere: the sid itself.
-session_key() { local k; k="$(cat "$HANDOFF_DIR/state/aliased-by/$1" 2>/dev/null)"; echo "${k:-$1}"; }
 REQUIRED_SECTIONS="Goal|Standing instructions|Decisions|Current state|In progress|Next steps|Key files|Gotchas|Open questions"
 # missing_sections <file> -> prints missing section names (one per line); empty when all present
 missing_sections() { local f="$1"; echo "$REQUIRED_SECTIONS" | tr '|' '\n' | while read -r sec; do grep -qiE "^##+ .*${sec}" "$f" 2>/dev/null || echo "$sec"; done; }
@@ -166,8 +162,8 @@ publish() {
   cp "$f" "$HANDOFF_DIR/by-pid/$CPID.md"; cp "$f" "$CURRENT"; echo "$CPID" > "$OWNER"
   if [ -n "$T3TID" ]; then
     local b; b="$(thread_doc)"; mkdir -p "$BYTHREAD"; cp "$f" "$b.md"
-    jq -nc --arg sid "$sid" --arg key "$( [ -n "$sid" ] && session_key "$sid")" --arg pid "$CPID" --arg doc "$f" --arg at "$(date -Iseconds)" \
-      '{sid:$sid, key:$key, pid:$pid, doc:$doc, at:$at}' > "$b.json"
+    jq -nc --arg sid "$sid" --arg pid "$CPID" --arg doc "$f" --arg at "$(date -Iseconds)" \
+      '{sid:$sid, pid:$pid, doc:$doc, at:$at}' > "$b.json"
   fi
   log publish "pid=$CPID <- $f${T3TID:+ (+ by-thread $T3TID)}"
 }
@@ -451,7 +447,7 @@ manual_parse() {
 # the handoff cannot be armed (bad model/effort, one already under way). line/inline: the rest of the message runs first.
 manual_arm() {
   local sid="$1" kind="${3:-start}" key doc R m e warn="" what req desc st
-  key="$(session_key "$sid")"; doc="$HANDOFF_DIR/sessions/$key.md"
+  key="$sid"; doc="$HANDOFF_DIR/sessions/$key.md"
   manual_parse "$2"; m="$MP_MODEL"; e="$MP_EFFORT"
   # a T3 handoff of this session already scheduled and not finished: nothing to arm
   st="$(cat "$HANDOFF_DIR/state/$sid.t3clear" 2>/dev/null)"

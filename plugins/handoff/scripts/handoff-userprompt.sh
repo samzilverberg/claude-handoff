@@ -5,7 +5,7 @@
 # or one whose alias failed). With T3_AUTOCLEAR the prompt must not run in that stale context (a resumed 300k+
 # session costs a full uncached read and acts on outdated state): block it (zero tokens; T3 shows the reason as a
 # notice) and recover the thread: newest handoff of the /clear chain + transcript digest, then /handoff:resume with the
-# prompt in a fresh T3 session (older T3: after a /clear that aliases T3's session to the new one). Outside T3
+# prompt in a fresh T3 session. Outside T3
 # nothing is blocked: the user picked this session (claude --resume) and the SessionStart note already says where the
 # work continues.
 # Recovery only when T3 still routes the thread to this stale session (t3.sh recover checks). A tombstoned session the
@@ -35,7 +35,7 @@ if [ -n "$MAN" ] && [ ! -f "$ST/tombstones/$SID.json" ]; then
   esac
 fi
 # T3_DEFER: a handoff (or its fresh session) armed for this session's next message: hold the message, start it
-defer_on_prompt "$SID" "$(jq -r '.prompt // empty' <<<"$IN")" "$HANDOFF_DIR/sessions/$(session_key "$SID").md" "$(session_key "$SID")" && exit 0
+defer_on_prompt "$SID" "$(jq -r '.prompt // empty' <<<"$IN")" "$HANDOFF_DIR/sessions/$SID.md" "$SID" && exit 0
 [ -f "$ST/tombstones/$SID.json" ] || exit 0
 [ "$(cfg T3_AUTOCLEAR false)" = "true" ] || { log userprompt "tombstoned sid=$SID (T3_AUTOCLEAR off: runs)"; exit 0; }
 P="$(jq -r '.prompt // empty' <<<"$IN")"; [ -n "$P" ] || exit 0

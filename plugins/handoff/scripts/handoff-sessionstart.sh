@@ -26,22 +26,14 @@ say_ctx() { OUT="${OUT:+$OUT
 
 case "$SRC" in
   clear|compact)
-    T3_RESUMING=""
     if [ "$SRC" = "clear" ]; then
-      # the session this /clear superseded (same pid; bridged by SessionEnd(clear)): link it to this one
+      # the session this /clear superseded (same pid; bridged by SessionEnd(clear)): link it to this one. T3 Code
+      # (>= 0.1.10) records the new session for the thread itself.
       B="$HANDOFF_DIR/state/pid-cleared/$CPID"; OLD="$(cat "$B" 2>/dev/null)"; rm -f "$B"
-      if [ -n "$OLD" ] && [ "$OLD" != "$SID" ]; then
-        tombstone_link "$OLD" "$SID"
-        [ "$(state_get "$(session_key "$OLD")" t3_clear)" = "1" ] && T3_RESUMING=1   # t3.sh sends /handoff:resume itself
-        # T3 layer: make the Claude session id T3 resumes for this thread follow this new session
-        if [ "$(cfg T3_AUTOCLEAR false)" = "true" ]; then
-          HANDOFF_TRANSCRIPT="$(jq -r '.transcript_path // empty' <<<"$IN")" bash "$(dirname "$0")/t3.sh" "$ROOT" "$LOG" "$SID" alias "$OLD" >/dev/null 2>&1
-        fi
-        mkdir -p "$HANDOFF_DIR/state/cleared"; echo "$SID" > "$HANDOFF_DIR/state/cleared/$OLD"
-      fi
+      [ -n "$OLD" ] && [ "$OLD" != "$SID" ] && tombstone_link "$OLD" "$SID"
     else
       # compact keeps the session id: start the per-context-window state over (attempt counters, latches)
-      rm -f "$HANDOFF_DIR/state/$(session_key "$SID").json"
+      rm -f "$HANDOFF_DIR/state/$SID.json"
     fi
     MINE="$HANDOFF_DIR/by-pid/$CPID.md"
     drop_thread_doc "$SRC in pid $CPID"   # consumed here, in-process: a later fresh session of the thread must not adopt it
@@ -52,8 +44,7 @@ case "$SRC" in
       # process (adopted by SessionStart(resume), dropped by the first Stop).
       [ "$SRC" = "clear" ] && [ -n "$T3TID" ] && { mkdir -p "$HANDOFF_DIR/by-session"; cp "$MINE" "$HANDOFF_DIR/by-session/$SID.md"; }
       # Without the CLAUDE.md import, the handoff is loaded on demand: tell Claude it exists
-      # (not when the T3 layer is about to send /handoff:resume itself).
-      if [ -z "$T3_RESUMING" ] && ! grep -qs '@.claude/handoff/current.md' "$ROOT/CLAUDE.md" "$ROOT/.claude/CLAUDE.md" 2>/dev/null; then
+      if ! grep -qs '@.claude/handoff/current.md' "$ROOT/CLAUDE.md" "$ROOT/.claude/CLAUDE.md" 2>/dev/null; then
         say_ctx "A handoff document from the previous context window of this conversation is staged (written at the user's request before the context was cleared). Before doing anything else, invoke the handoff:resume skill to load it, then continue from its Next steps."
       fi
     fi ;;
@@ -62,16 +53,14 @@ case "$SRC" in
     # the same thread. Adopt the handoff its previous session staged for the thread (see publish in handoff-lib.sh).
     TB="$(thread_doc)"
     if [ "$SRC" = "startup" ] && [ -n "$T3TID" ] && [ -s "$TB.md" ]; then
-      OLDS="$(jq -r '.sid // empty' "$TB.json" 2>/dev/null)"; OLDK="$(jq -r '.key // empty' "$TB.json" 2>/dev/null)"
+      OLDS="$(jq -r '.sid // empty' "$TB.json" 2>/dev/null)"
       cp "$TB.md" "$HANDOFF_DIR/by-pid/$CPID.md"; cp "$TB.md" "$CURRENT"; echo "$CPID" > "$OWNER"
       log sessionstart "adopted the handoff staged for T3 thread $T3TID (from session ${OLDS:-?}) -> pid $CPID"
-      # the previous session(s) of the thread are superseded by this one: tombstone + link (as SessionEnd(clear) and
-      # SessionStart(clear) do for an in-process /clear); its key too when it ran aliased (T3's id before 0.7)
-      [ "$OLDK" = "$OLDS" ] && OLDK=""
-      for o in "$OLDS" "$OLDK"; do
-        [ -n "$o" ] && [ "$o" != "$SID" ] || continue
-        is_tombstoned "$o" || tombstone_set "$o" "$CPID"; tombstone_link "$o" "$SID"
-      done
+      # the previous session of the thread is superseded by this one: tombstone + link (as SessionEnd(clear) and
+      # SessionStart(clear) do for an in-process /clear)
+      if [ -n "$OLDS" ] && [ "$OLDS" != "$SID" ]; then
+        is_tombstoned "$OLDS" || tombstone_set "$OLDS" "$CPID"; tombstone_link "$OLDS" "$SID"
+      fi
       [ -n "$OLDS" ] && { mkdir -p "$HANDOFF_DIR/state/cleared"; echo "$SID" > "$HANDOFF_DIR/state/cleared/$OLDS"; }   # for t3.sh's worker
       AUTO="$HANDOFF_DIR/state/t3-fresh/$(basename "$TB")"
       if [ -f "$AUTO" ]; then rm -f "$AUTO"   # the T3 layer's first message here is /handoff:resume itself

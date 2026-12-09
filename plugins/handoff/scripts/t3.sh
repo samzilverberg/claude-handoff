@@ -1,66 +1,47 @@
 #!/bin/bash
 # T3 Code layer (opt-in: T3_AUTOCLEAR=true). The base plugin works anywhere: hooks write and stage the handoff and
 # the user types /clear + /handoff:resume. Under T3 Code this helper drives the handoff with t3ctl, inside the same
-# thread, and keeps T3's view of the thread pointed at the live Claude session. Two flows, picked in the preflight:
-#   fresh  (T3 Code >= 0.1.9, server capability freshContext): one "/handoff:resume" sent with `t3ctl threads send
-#          --fresh`. T3 starts a new Claude session (new process, SessionStart(startup)) in the same thread and records
-#          its id itself: no alias, no stale resume. The new session adopts the doc staged for the thread
-#          (by-thread/<thread>.md, see publish in handoff-lib.sh).
-#   clear  (older T3, or HANDOFF_T3_FRESH=false): "/clear" + "/handoff:resume" as plain text, with the alias below
-#          on T3 < 0.1.10.
+# thread: one "/handoff:resume" sent with `t3ctl threads send --fresh`. T3 starts a new Claude session (new process,
+# SessionStart(startup)) in the same thread and records its id itself. The new session adopts the doc staged for the
+# thread (by-thread/<thread>.md, see publish in handoff-lib.sh).
 #
 #   check [sid]            preflight (+ thread resolution with a sid); prints "ok: …" or the reason, exit 0/1.
 #   nudge <file>           send the handoff-writing request to this thread as its OWN turn (T3 shows only a turn's
 #                          last assistant message; an in-turn nudge would hide the real reply behind "Worked for …").
-#   clear <doc>            once the handoff is staged: when the thread is idle, fresh flow: send "/handoff:resume" in
-#                          a fresh session and wait for it to adopt the doc; clear flow: send "/clear", wait for the
-#                          new session (SessionStart(clear) + alias), then send "/handoff:resume".
+#   clear <doc>            once the handoff is staged: when the thread is idle, send "/handoff:resume" in a fresh
+#                          session and wait for it to adopt the doc.
 #                          HANDOFF_FRESH_MODEL / HANDOFF_FRESH_EFFORT (/handoff:now): `-m` / `-e` on that send.
 #   model <ref> <effort>   (/handoff:now) resolve a model / effort for the fresh session; see the mode below.
-#   alias <old sid>        (SessionStart(clear), sid = the new session) point the Claude session id T3 resumes for
-#                          this thread at the new session's transcript (see below). Local only: db + files.
-#   recover <prompt-file>  (UserPromptSubmit of a tombstoned session that T3 resumed: a /clear before 0.6 or a
-#                          failed alias) stage the newest handoff of its /clear chain with a digest of the later
-#                          transcripts inlined, then the handoff as above (fresh or /clear) with the prompt.
+#   recover <prompt-file>  (UserPromptSubmit of a tombstoned session that T3 resumed: a /clear by plugin <= 0.5, or a
+#                          thread an older T3 kept on its pre-/clear session) stage the newest handoff of its /clear
+#                          chain with a digest of the later transcripts inlined, then the handoff as above with the prompt.
 #
-# The alias (clear flow only). T3 Code (Beta) 0.1.x records a thread's Claude session id once (statev2.sqlite,
-# payload_json.nativeThreadRef.nativeId = R) and ignores the new id a /clear mints; whenever it respawns the process
-# (idle reap, app restart) it runs `resume: R`. So after each /clear, R's transcript <R>.jsonl becomes a symlink to
-# the new session's transcript (the original is kept as <R>.jsonl.pre-handoff): a respawn loads the live context,
-# appends through the link, and keeps reporting id R, which is what T3 expects. Plugin state and handoff docs of the
-# post-/clear sessions are keyed by R (state/aliased-by/<sid>), so they carry over such a respawn. Checked first:
-# T3 pins no conversation head for the thread (resumeSessionAt would name a message the link hides), <R>.jsonl is in
-# the same transcript dir as the new session (same project), and R is not already the new session (a T3 that follows
-# /clear itself needs no alias).
-# T3 Code >= 0.1.10 (pingdotgg/t3code#35054) follows a Claude-side /clear itself: it records the new session id when
-# Claude reports it (system/init) and the next turn reopens the process on it. There the alias is skipped (asked from
-# the server version: SessionStart(clear) runs before T3 has recorded the new id, so the db cannot tell yet) and a
-# background check logs whether T3 did record it. Without a reachable server the alias is made as before.
-#
-# Requires T3 Code (Beta) >= 0.1.0 (state db ~/.t3/userdata/statev2.sqlite, read-only) and t3ctl. Every failure
-# is logged ([t3] in hooks.log) and printed; nothing is sent or linked then.
+# Requires T3 Code (Beta) >= 0.1.10 (MIN_T3): it records the session a Claude-side /clear starts (pingdotgg/t3code#35054)
+# and offers fresh sessions (server capability freshContext); t3ctl >= 0.8.0 (send --fresh); T3CODE_THREAD_ID in the
+# Claude process. Older T3 resumed the pre-/clear session; plugin 0.6 - 0.11 worked around that by aliasing T3's session
+# id to the new transcript (<R>.jsonl symlink, state/aliased-by). 0.12.0 dropped that code; links and .pre-handoff files
+# it left are not touched (docs/t3-clear-session-workaround.md). The state db (~/.t3/userdata/statev2.sqlite) is read
+# only. Every failure is logged ([t3] in hooks.log) and printed; nothing is sent then.
 # Guards: host is T3 Code; t3ctl/sqlite3 present; db, table, columns and payload shape as expected; server reachable,
-# supported, >= MIN_T3 (alias: version only, best effort); thread resolved by exact Claude session id
-# (nativeThreadRef.nativeId), via the alias map, or via our /clear tombstone chain; the thread's workspace is this
-# project dir; the mapping is re-checked right before every send.
-# Codex (HANDOFF_AGENT=codex, from scripts/codex-stop.sh): nudge and clear only, fresh flow only. Codex runs one
-# app-server for every T3 thread (no T3CODE_THREAD_ID), so the thread comes from the db by the Codex session id
-# (nativeThreadRef.nativeId), and the fresh session gets the handoff document inline as its first message (no
-# /handoff:resume skill, no adoption): `clear <doc>` sends "[handoff plugin] … <doc>" with --fresh, then waits for T3
-# to record the new Codex session for the thread and tombstones the old one.
+# supported, >= MIN_T3, freshContext; thread resolved by exact Claude session id (nativeThreadRef.nativeId) or via our
+# /clear tombstone chain, and equal to this process's T3CODE_THREAD_ID; the thread's workspace is this project dir; the
+# mapping is re-checked right before every send.
+# Codex (HANDOFF_AGENT=codex, from scripts/codex-stop.sh): nudge and clear only. Codex runs one app-server for every
+# T3 thread (no T3CODE_THREAD_ID), so the thread comes from the db by the Codex session id (nativeThreadRef.nativeId),
+# and the fresh session gets the handoff document inline as its first message (no /handoff:resume skill, no adoption):
+# `clear <doc>` sends "[handoff plugin] … <doc>" with --fresh, then waits for T3 to record the new Codex session for the
+# thread and tombstones the old one.
 # Usage: t3.sh <project root> <hooks.log> <claude session id> <mode> [arg]
-#        HANDOFF_T3_FRESH=false: use the clear flow even where T3 offers fresh sessions.
 #        HANDOFF_T3_DRYRUN=1: resolve and print only. HANDOFF_T3_DB: db path override. HANDOFF_T3_SEND_TIMEOUT (600).
-#        HANDOFF_TRANSCRIPT: transcript path of <session id> (alias, recover). HANDOFF_T3_CLEAR_WAIT: seconds to wait
-#        for the new session after /clear or the fresh send (30).
+#        HANDOFF_TRANSCRIPT: transcript path of <session id> (recover). HANDOFF_T3_CLEAR_WAIT: seconds to wait for the
+#        fresh session to adopt the doc (30).
 
 T3DB="${HANDOFF_T3_DB:-$HOME/.t3/userdata/statev2.sqlite}"
 LEGACY_DB="$HOME/.t3/userdata/state.sqlite"
-MIN_T3="0.1.0"
-FOLLOWS_CLEAR="0.1.10"   # first T3 Code that records the session a Claude-side /clear starts (#35054)
+MIN_T3="0.1.10"   # records the session a Claude-side /clear starts (#35054); fresh sessions (freshContext, 0.1.9)
 SEND_TIMEOUT="${HANDOFF_T3_SEND_TIMEOUT:-600}"
 V2T=orchestration_v2_projection_provider_threads
-NEED="T3 automation needs T3 Code (Beta) >= $MIN_T3 (state db statev2.sqlite)"
+NEED="T3 automation needs T3 Code (Beta) >= $MIN_T3: update T3 Code to $MIN_T3 or later"
 
 t3() { T3CTL_AGENT=1 t3ctl "$@"; }
 # foreground reads run inside hook timeouts: cap each at 5 s (perl ships with macOS)
@@ -132,9 +113,9 @@ SID="${3:-}"; MODE="${4:-}"; ARG="$5"
 say() { echo "$(date +%T) [t3] $*" >> "$LOG"; echo "$*"; }
 logq() { echo "$(date +%T) [t3] $*" >> "$LOG"; }
 
-# ---- background worker: t3.sh <root> <log> <msid> --bg <nudge|clear|fresh> <tid> <file> [live sid]
+# ---- background worker: t3.sh <root> <log> <msid> --bg <nudge|fresh> <tid> <file> [live sid]
 # msid = the session id T3 maps the thread to (re-checked before every send); live sid = the session running the
-# hooks. clear/fresh: <file> = /handoff:resume arguments (may be empty).
+# hooks. fresh: <file> = /handoff:resume arguments (may be empty; Codex: the handoff document).
 if [ "$MODE" = "--bg" ]; then
   BMODE="$5"; TID="$6"; FILE="$7"; LIVE="${8:-$SID}"
   OUTCOME="$HANDOFF_DIR/state/$LIVE.t3clear"
@@ -222,13 +203,6 @@ if [ "$MODE" = "--bg" ]; then
     return 0
   }
   case "$BMODE" in
-    follow)
-      # alias skipped because T3 follows /clear itself: check (log only) that it records the new session $SID
-      i=0; while [ "$(session_of_thread "$TID")" != "$SID" ] && [ $i -lt $(( ${HANDOFF_T3_CLEAR_WAIT:-30} * 2 )) ]; do sleep 0.5; i=$((i+1)); done
-      now="$(session_of_thread "$TID")"
-      if [ "$now" = "$SID" ]; then logq "T3 records the post-/clear session $SID for thread $TID"
-      else logq "WARNING: T3 still maps thread $TID to '$now', not the post-/clear session $SID: a respawn would resume the pre-clear context (no alias was made: T3 Code $FILE)"; fi
-      exit 0 ;;
     nudge)
       PRESEND=nudge_obsolete; send_when_idle "handoff nudge" "$FILE"; rc=$?
       [ $rc -eq 0 ] && logq "sent handoff nudge turn to $TID"
@@ -286,34 +260,13 @@ if [ "$MODE" = "--bg" ]; then
       if [ "$(session_of_thread "$TID")" = "$NEW" ]; then logq "T3 records session $NEW for thread $TID"
       else logq "WARNING: T3 maps thread $TID to '$(session_of_thread "$TID")', not the fresh session $NEW"; fi
       echo "done:$NEW" > "$OUTCOME"; logq "handoff of $TID to fresh session $NEW complete"; exit 0 ;;
-    clear)
-      fail() { echo "failed:$1" > "$OUTCOME"; logq "handoff of $TID failed: $1; type /clear, then /handoff:resume"; exit 0; }
-      C="$HANDOFF_DIR/state/$LIVE.clear-cmd.txt"; printf '/clear' > "$C"
-      MARK="$HANDOFF_DIR/state/cleared/$LIVE"; rm -f "$MARK"
-      send_when_idle "/clear" "$C" || fail "/clear not sent: $WHYNOT"
-      logq "sent /clear to $TID"
-      # SessionStart(clear) writes state/cleared/<live sid> = new sid (after the alias step)
-      i=0; while [ ! -s "$MARK" ] && [ $i -lt $(( ${HANDOFF_T3_CLEAR_WAIT:-30} * 2 )) ]; do sleep 0.5; i=$((i+1)); done
-      [ -s "$MARK" ] || fail "no new session observed after /clear"
-      NEW="$(cat "$MARK")"
-      if [ "$(cat "$HANDOFF_DIR/state/aliases/$SID" 2>/dev/null)" = "$NEW" ]; then logq "session $SID (T3's) now follows $NEW"
-      else
-        # T3 >= 0.1.10 records the new session itself, shortly after the /clear: from now on the thread maps to it
-        i=0; while [ "$(session_of_thread "$TID")" != "$NEW" ] && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done
-        if [ "$(session_of_thread "$TID")" = "$NEW" ]; then logq "T3 records session $NEW for thread $TID (it follows /clear)"; SID="$NEW"
-        else logq "WARNING: session $SID (T3's) is NOT aliased to $NEW and T3 did not record $NEW (see the alias line above); a T3 respawn would resume the pre-clear context"; fi
-      fi
-      Rf="$HANDOFF_DIR/state/$LIVE.resume-cmd.txt"
-      { printf '/handoff:resume'; [ -s "$FILE" ] && { printf ' '; cat "$FILE"; }; } > "$Rf"
-      send_when_idle "/handoff:resume${MSEL[*]:+ (${MSEL[*]})}" "$Rf" "${MSEL[@]}" || fail "/handoff:resume not sent after the /clear: $WHYNOT"
-      echo "done:$NEW" > "$OUTCOME"; logq "sent /handoff:resume to $TID: handoff to session $NEW complete"; exit 0 ;;
   esac
   exit 0
 fi
 
 # ---- foreground
 skip() { if [ "$MODE" = "check" ]; then say "$1"; exit 1; fi; say "$1; $MODE skipped"; exit 0; }
-case "$MODE" in check|nudge|clear|alias|recover|model) ;; *) say "unknown mode '$MODE'; skipped"; exit 0;; esac
+case "$MODE" in check|nudge|clear|recover|model) ;; *) say "unknown mode '$MODE'; skipped"; exit 0;; esac
 
 # ---- model <ref|""> <effort|"">: (/handoff:now) resolve the model and effort the fresh session should run on, against
 # `t3ctl models` and this thread's current selection (T3CODE_THREAD_ID). Prints one line:
@@ -372,9 +325,8 @@ if [ "$MODE" = model ]; then
       end' <<<"$CAT" 2>/dev/null || echo "skip: could not read the t3ctl model list"
   exit 0
 fi
-[ "$AGENT" = codex ] && case "$MODE" in alias|recover) say "$MODE: Claude only; skipped"; exit 0;; esac
+[ "$AGENT" = codex ] && [ "$MODE" = recover ] && { say "recover: Claude only; skipped"; exit 0; }
 case "$MODE" in nudge|clear|recover) [ -s "$ARG" ] || { say "$MODE: file '$ARG' missing or empty; skipped"; exit 0; };; esac
-[ "$MODE" = "alias" ] && [ -z "$ARG" ] && { say "alias: no pre-clear session id; skipped"; exit 0; }
 
 is_t3_host() {
   [ "$__CFBundleIdentifier" = "com.t3tools.t3code" ] && return 0
@@ -391,15 +343,6 @@ predecessor_of() {
   [ -n "$f" ] && basename "$f" .json
 }
 version_ge() { [ "$(printf '%s\n%s\n' "${2%%-*}" "${1%%-*}" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" = "${2%%-*}" ]; }
-# t3_follows_clear <server version>: T3 records the session a Claude-side /clear starts (>= FOLLOWS_CLEAR). Pre-releases
-# of 0.1.10 have it from nightly 20261112.4603 on; an older or unrecognised 0.1.10 pre-release counts as without it.
-t3_follows_clear() {
-  local v="$1" base="${1%%-*}" n
-  version_ge "$base" "$FOLLOWS_CLEAR" || return 1
-  [ "$v" = "$base" ] || [ "$base" != "$FOLLOWS_CLEAR" ] && return 0
-  n="$(sed -n 's/^[0-9.]*-nightly\.\([0-9]\{8\}\)\.\([0-9]\{1,\}\).*/\1 \2/p' <<<"$v")"; [ -n "$n" ] || return 1
-  set -- $n; [ "$1" -gt 20261112 ] || { [ "$1" -eq 20261112 ] && [ "$2" -ge 4603 ]; }
-}
 realdir() { (cd "$1" 2>/dev/null && pwd -P); }
 
 # 1. preflight
@@ -415,58 +358,27 @@ COLS="$(q "select group_concat(name) from pragma_table_info('$V2T')")" || skip "
 for c in thread_id updated_at payload_json; do
   case ",$COLS," in *",$c,"*) ;; *) skip "T3 db table $V2T lacks column $c (T3 Code db layout changed?)";; esac
 done
-VER="(not asked)"
-if [ "$MODE" != "alias" ]; then
-  command -v t3ctl >/dev/null 2>&1 || skip "t3ctl not on PATH (install: https://github.com/samzilverberg/t3ctl)"
-  ENV="$(t3json env)"
-  VER="$(jq -r '.serverVersion // empty' <<<"$ENV" 2>/dev/null)"
-  [ -n "$VER" ] || skip "T3 Code server not reachable via t3ctl within 5 s ($(jq -r '.error.code // .error.message // empty' <<<"$ENV" 2>/dev/null || true)); is T3 Code running?"
-  [ "$(jq -r '.supported' <<<"$ENV" 2>/dev/null)" = "false" ] && skip "T3 Code server $VER is not supported by this t3ctl (update t3ctl or T3 Code)"
-  version_ge "$VER" "$MIN_T3" || skip "T3 Code server $VER < $MIN_T3; $NEED"
-elif command -v t3ctl >/dev/null 2>&1; then
-  # alias (inside SessionStart's 10 s): only the server version, to skip the alias where T3 follows /clear itself
-  VER="$(t3json env | jq -r '.serverVersion // empty' 2>/dev/null)"; [ -n "$VER" ] || VER="(unreachable)"
-fi
-# handoff flow: fresh session where T3 offers it (and this process knows its thread), else /clear + alias
-FLOW=clear; FLOWWHY="no freshContext in T3 Code $VER"
-if [ "$MODE" != "alias" ]; then
-  if [ "$(cfg T3_FRESH true)" != "true" ]; then FLOWWHY="HANDOFF_T3_FRESH=false"
-  elif [ "$(jq -r '.capabilities.freshContext // false' <<<"$ENV" 2>/dev/null)" != "true" ]; then :
-  elif [ -z "$T3TID" ] && [ "$AGENT" != codex ]; then FLOWWHY="T3CODE_THREAD_ID not set in this process"
-  elif ! version_ge "$(t3 --version 2>/dev/null)" 0.8.0; then FLOWWHY="t3ctl $(t3 --version 2>/dev/null) has no send --fresh (needs >= 0.8.0)"
-  else FLOW=fresh; FLOWWHY=""; fi
-fi
-FLOWDESC="handoff via fresh session"; [ "$FLOW" = fresh ] || FLOWDESC="handoff via /clear + alias ($FLOWWHY)"
-# Codex: no /clear flow (a Codex /clear is not reachable through T3): fresh sessions or nothing
-[ "$AGENT" = codex ] && [ "$MODE" != alias ] && [ "$FLOW" != fresh ] && skip "Codex handoff needs T3 fresh sessions ($FLOWWHY; T3 Code >= 0.1.9, t3ctl >= 0.8.0)"
+command -v t3ctl >/dev/null 2>&1 || skip "t3ctl not on PATH (install: https://github.com/samzilverberg/t3ctl)"
+ENV="$(t3json env)"
+VER="$(jq -r '.serverVersion // empty' <<<"$ENV" 2>/dev/null)"
+[ -n "$VER" ] || skip "T3 Code server not reachable via t3ctl within 5 s ($(jq -r '.error.code // .error.message // empty' <<<"$ENV" 2>/dev/null || true)); is T3 Code running?"
+[ "$(jq -r '.supported' <<<"$ENV" 2>/dev/null)" = "false" ] && skip "T3 Code server $VER is not supported by this t3ctl (update t3ctl or T3 Code)"
+version_ge "$VER" "$MIN_T3" || skip "T3 Code $VER is too old: $NEED"
+[ "$(jq -r '.capabilities.freshContext // false' <<<"$ENV" 2>/dev/null)" = "true" ] || skip "T3 Code $VER offers no fresh sessions (server capability freshContext); update T3 Code"
+CTLV="$(t3 --version 2>/dev/null)"
+version_ge "$CTLV" 0.8.0 || skip "t3ctl ${CTLV:-?} has no send --fresh (needs >= 0.8.0; update t3ctl)"
+# the fresh session finds the doc by its T3 thread (by-thread/<T3CODE_THREAD_ID>.md); Codex: no thread env, no adoption
+[ -n "$T3TID" ] || [ "$AGENT" = codex ] || skip "T3CODE_THREAD_ID not set in this process (T3 Code sets it for its agents)"
 
-if [ "$MODE" = "check" ] && [ -z "$SID" ]; then say "ok: T3 Code $VER, $(basename "$T3DB") readable, t3ctl ready; $FLOWDESC"; exit 0; fi
+if [ "$MODE" = "check" ] && [ -z "$SID" ]; then say "ok: T3 Code $VER, $(basename "$T3DB") readable, t3ctl $CTLV ready"; exit 0; fi
 
-# 2. thread resolution (alias: of the pre-clear session)
+# 2. thread resolution
 [ -n "$SID" ] || skip "no $AGENT session id"
 
-# ---- alias where T3 follows /clear itself: nothing to link. Checked before the thread lookup: T3 may already have
-# moved the thread off the pre-clear session. The new session keeps its own id as its key (no aliased-by entry); the
-# pre-clear session stays tombstoned (SessionEnd(clear)) and so does the id it ran under when it was itself aliased.
-if [ "$MODE" = "alias" ] && t3_follows_clear "$VER"; then
-  TID="$(thread_for_session "$SID")"; [ -n "$TID" ] || TID="$(thread_for_session "$ARG")"; [ -n "$TID" ] || TID="$T3TID"
-  K="$(session_key "$ARG")"
-  if [ "$K" != "$ARG" ] && [ "$K" != "$SID" ]; then
-    is_tombstoned "$K" || tombstone_set "$K" "${CPID:-?}" >/dev/null; tombstone_link "$K" "$SID"
-  fi
-  say "T3 Code $VER (>= $FOLLOWS_CLEAR) follows /clear natively; no alias for $ARG -> $SID (thread ${TID:-unknown})"
-  [ -n "$TID" ] && [ -z "$HANDOFF_T3_DRYRUN" ] && { nohup bash "$0" "$ROOT" "$LOG" "$SID" --bg follow "$TID" "$VER" >/dev/null 2>&1 & disown 2>/dev/null || true; }
-  exit 0
-fi
-LOOK="$SID"; [ "$MODE" = "alias" ] && LOOK="$ARG"
+LOOK="$SID"
 TID="$(thread_for_session "$LOOK")"; HOW="session id"; MSID="$LOOK"
 [ -s "$DBERR" ] && skip "cannot read T3 db $T3DB ($(dberr))"
-# a post-/clear session the T3 layer aliased: T3 knows it as the aliased id
-if [ -z "$TID" ]; then
-  K="$(session_key "$LOOK")"
-  [ "$K" != "$LOOK" ] && { TID="$(thread_for_session "$K")"; [ -n "$TID" ] && { MSID="$K"; HOW="alias of $K"; }; }
-fi
-# sessions /cleared without an alias (plugin <= 0.5, alias failed): follow our /clear chain back (bounded)
+# sessions /cleared in place that T3 never recorded (plugin <= 0.5 on T3 < 0.1.10): follow our /clear chain back (bounded)
 hops=0; cur="$LOOK"
 while [ -z "$TID" ] && [ $hops -lt 20 ]; do
   cur="$(predecessor_of "$cur")"; [ -n "$cur" ] || break
@@ -479,8 +391,8 @@ if [ -z "$TID" ]; then
   skip "session $LOOK (and its pre-clear ancestors) not found in T3 state db $(basename "$T3DB")"
 fi
 
-# ---- recover gate: recover only a thread T3 still routes to this stale session ($MSID: the session itself, its alias
-# key, or a pre-clear ancestor). Anywhere else the prompt is a wake of (or stray input into) a replaced process that is
+# ---- recover gate: recover only a thread T3 still routes to this stale session ($MSID: the session itself or a
+# pre-clear ancestor). Anywhere else the prompt is a wake of (or stray input into) a replaced process that is
 # still alive: no recovery, nothing sent (thread 569772de: seven recoveries, six asks into the new session). Printed for
 # handoff-userprompt.sh, which logs (rate-limited) and blocks: REPLACED <session> successor|other.
 if [ "$MODE" = "recover" ]; then
@@ -493,32 +405,6 @@ if [ "$MODE" = "recover" ]; then
   # a background-task notification Claude injects into the stale process is not the user's message: never recover
   # with it (the fresh session would get it as the user's message); the next real message recovers the thread
   case "$(head -c 40 "$ARG")" in "<task-notification>"*) echo "WAKE_STALE $TID"; exit 0;; esac
-fi
-
-# ---- alias: local only (runs inside SessionStart's 10 s)
-if [ "$MODE" = "alias" ]; then
-  R="$MSID"; NEWT="$HANDOFF_TRANSCRIPT"
-  [ "$R" = "$SID" ] && { say "T3 already records the new session $SID for thread $TID; no alias needed"; exit 0; }
-  HEAD="$(q "select json_extract(payload_json,'\$.nativeConversationHeadRef') from $V2T where thread_id='$TID' order by updated_at desc limit 1")"
-  [ -n "$HEAD" ] && skip "T3 pins a conversation head for thread $TID ($HEAD): resuming at it through an alias is unsafe"
-  [ -n "$NEWT" ] || skip "no transcript path for the new session $SID"
-  TD="$(dirname "$NEWT")"; RF="$TD/$R.jsonl"
-  [ "$(basename "$NEWT")" = "$SID.jsonl" ] || skip "transcript $NEWT is not named after session $SID (Claude Code layout changed?)"
-  [ -e "$RF" ] || [ -L "$RF" ] || skip "T3's session transcript $RF not found (thread $TID runs elsewhere?)"
-  if [ -n "$HANDOFF_T3_DRYRUN" ]; then say "alias $R -> $SID for thread $TID (dry run)"; exit 0; fi
-  if [ ! -L "$RF" ]; then
-    KEEP="$RF.pre-handoff"; [ -e "$KEEP" ] && KEEP="$RF.pre-handoff-$(now)"
-    mv "$RF" "$KEEP" || skip "cannot move $RF aside"
-  fi
-  ln -sfn "$SID.jsonl" "$RF" || skip "cannot link $RF"
-  mkdir -p "$HANDOFF_DIR/state/aliases" "$HANDOFF_DIR/state/aliased-by" "$HANDOFF_DIR/state/tombstones/aliased" "$HANDOFF_DIR/sessions/archive"
-  echo "$SID" > "$HANDOFF_DIR/state/aliases/$R"; echo "$R" > "$HANDOFF_DIR/state/aliased-by/$SID"
-  # R is live again (as the new context); its per-window state and the consumed handoff start over
-  [ -f "$(tombstone_file "$R")" ] && mv "$(tombstone_file "$R")" "$HANDOFF_DIR/state/tombstones/aliased/$R.json"
-  rm -f "$HANDOFF_DIR/state/$R.json"
-  [ -f "$HANDOFF_DIR/sessions/$R.md" ] && mv "$HANDOFF_DIR/sessions/$R.md" "$HANDOFF_DIR/sessions/archive/$R-$(now).md"
-  say "aliased T3's session $R (thread $TID, matched by $HOW) -> $SID: a T3 respawn resumes the new context"
-  exit 0
 fi
 
 TJ="$(thread_json "$TID")"
@@ -536,8 +422,8 @@ if [ -n "$WT" ] && [ "$(realdir "$WT")" != "$(realdir "$ROOT")" ]; then
     *) skip "thread $TID works in $WT, not in this project dir $ROOT";; esac
 fi
 # the fresh session finds the doc by this process's T3 thread: it must be the thread resolved here
-if [ "$FLOW" = fresh ] && [ "$AGENT" != codex ] && [ "$T3TID" != "$TID" ]; then FLOW=clear; FLOWWHY="this process's T3CODE_THREAD_ID $T3TID is not thread $TID"; FLOWDESC="handoff via /clear + alias ($FLOWWHY)"; fi
-[ "$MODE" = "check" ] && { say "ok: T3 Code $VER; session $SID -> thread $TID ($ST, matched by $HOW); $FLOWDESC"; exit 0; }
+[ "$AGENT" = codex ] || [ "$T3TID" = "$TID" ] || skip "this process's T3CODE_THREAD_ID $T3TID is not thread $TID (matched by $HOW)"
+[ "$MODE" = "check" ] && { say "ok: T3 Code $VER; session $SID -> thread $TID ($ST, matched by $HOW)"; exit 0; }
 
 bg() { nohup bash "$0" "$ROOT" "$LOG" "$MSID" --bg "$@" >/dev/null 2>&1 & BGPID=$!; disown 2>/dev/null || true; }
 
@@ -556,26 +442,24 @@ case "$MODE" in
 
   clear)
     if [ "$AGENT" = codex ]; then say "handoff (document sent as a fresh session) scheduled for thread $TID (matched by $HOW, session $SID)"
-    elif [ "$FLOW" = fresh ]; then say "handoff (/handoff:resume in a fresh session$( [ -n "${HANDOFF_FRESH_MODEL:-}${HANDOFF_FRESH_EFFORT:-}" ] && echo ", model ${HANDOFF_FRESH_MODEL:--} effort ${HANDOFF_FRESH_EFFORT:--}")) scheduled for thread $TID (matched by $HOW, session $SID)"
-    else say "handoff (/clear, then /handoff:resume) scheduled for thread $TID (matched by $HOW, session $SID; $FLOWWHY)"; fi
+    else say "handoff (/handoff:resume in a fresh session$( [ -n "${HANDOFF_FRESH_MODEL:-}${HANDOFF_FRESH_EFFORT:-}" ] && echo ", model ${HANDOFF_FRESH_MODEL:--} effort ${HANDOFF_FRESH_EFFORT:--}")) scheduled for thread $TID (matched by $HOW, session $SID)"; fi
     [ -n "$HANDOFF_T3_DRYRUN" ] && exit 0
     echo "pending" > "$HANDOFF_DIR/state/$SID.t3clear"; rm -f "$HANDOFF_DIR/state/$SID.bgask"   # a new handoff: its own ask
     # HANDOFF_RESUME_ARGS (T3_DEFER): file with the user's held-back message, passed on to the fresh session
-    if [ "$AGENT" = codex ]; then bg fresh "$TID" "$ARG" "$SID"; else bg "$FLOW" "$TID" "${HANDOFF_RESUME_ARGS:-}" "$SID"; fi ;;
+    if [ "$AGENT" = codex ]; then bg fresh "$TID" "$ARG" "$SID"; else bg fresh "$TID" "${HANDOFF_RESUME_ARGS:-}" "$SID"; fi ;;
 
   recover)
     # Tombstoned session resumed by T3: chain SID -> continued_by -> … -> tail. Stage the newest handoff doc of the
     # chain, with a digest of everything the later sessions said after it inlined, as THIS session's handoff, then
-    # the handoff: fresh flow (T3 then records the fresh session) or /clear (which aliases T3's session to the fresh
-    # one) + /handoff:resume.
+    # /handoff:resume in a fresh session (T3 then records it for the thread). A chain member's doc is
+    # sessions/<its id>.md (plugin 0.6 kept the docs of aliased sessions under T3's id: that id heads the chain T3
+    # resumes, so its own name finds them).
     CHAIN=("$SID"); cur="$SID"; i=0
     while [ $i -lt 20 ]; do nx="$(tombstone_get "$cur" continued_by)"; [ -n "$nx" ] || break; CHAIN+=("$nx"); cur="$nx"; i=$((i+1)); done
     TAIL="${CHAIN[${#CHAIN[@]}-1]}"
     DOC=""; DOCI=-1
     for ((k=${#CHAIN[@]}-1; k>=0; k--)); do
-      for d in "$HANDOFF_DIR/sessions/${CHAIN[$k]}.md" "$HANDOFF_DIR/sessions/$(session_key "${CHAIN[$k]}").md"; do
-        [ -s "$d" ] && { DOC="$d"; DOCI=$k; break 2; }
-      done
+      d="$HANDOFF_DIR/sessions/${CHAIN[$k]}.md"; [ -s "$d" ] && { DOC="$d"; DOCI=$k; break; }
     done
     TDIR="$(dirname "${HANDOFF_TRANSCRIPT:-/nonexistent/x}")"
     SINCE="1970-01-01T00:00:00Z"; [ -n "$DOC" ] && SINCE="$(date -u -r "$(mtime "$DOC")" +%Y-%m-%dT%H:%M:%SZ)"
@@ -590,7 +474,7 @@ case "$MODE" in
           | "- **\(.type)** \(.timestamp[0:16]): \($t | gsub("\n+"; " ") | .[0:600])"' "$tf" 2>/dev/null | tail -n 80
       done; } > "$DIG"
     if [ -n "$HANDOFF_T3_DRYRUN" ]; then say "recover thread $TID from ${DOC:-no doc} + digest $DIG (dry run)"; exit 0; fi
-    REC="$HANDOFF_DIR/sessions/$(session_key "$SID").md"
+    REC="$HANDOFF_DIR/sessions/$SID.md"
     { printf -- '---\nsession: %s\nreason: t3-recovery (chain %s)\nwritten: %s\n---\n\n' "$SID" "${CHAIN[*]}" "$(date -Iseconds)"
       printf '> Recovery note: T3 Code resumed this thread on a stale Claude session (%s) that had been /cleared; the work went on in later sessions (newest: %s). Below is the newest handoff document of that chain. The section "Transcript after this handoff" at the end holds what the user and the assistant said after it (newer than everything above it): re-check anything it reports as in progress.\n\n' "$SID" "$TAIL"
       if [ -n "$DOC" ]; then awk 'NR==1&&$0=="---"{f=1;next} f&&$0=="---"{f=0;next} !f' "$DOC" | sed '/./,$!d'
@@ -602,9 +486,8 @@ case "$MODE" in
     A="$HANDOFF_DIR/state/$SID.resume-args.txt"
     { printf 'This thread was just recovered by the handoff plugin: the earlier "STOP — stale session resume" note no longer applies. Before the Next steps, handle this message the user sent while the recovery ran:\n\n'; cat "$ARG"; } > "$A"
     echo "pending" > "$HANDOFF_DIR/state/$SID.t3clear"
-    if [ "$FLOW" = fresh ]; then say "recovering thread $TID from ${DOC:-no doc} + digest $DIG (/handoff:resume with the user's message, in a fresh session)"
-    else say "recovering thread $TID from ${DOC:-no doc} + digest $DIG (/clear, then /handoff:resume with the user's message)"; fi
-    bg "$FLOW" "$TID" "$A" "$SID"
+    say "recovering thread $TID from ${DOC:-no doc} + digest $DIG (/handoff:resume with the user's message, in a fresh session)"
+    bg fresh "$TID" "$A" "$SID"
     echo "RECOVERING" ;;
 esac
 exit 0
