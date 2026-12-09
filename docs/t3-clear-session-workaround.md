@@ -369,6 +369,17 @@ The user base runs T3 Code >= 0.1.10 (0.1.15 at the time), where the alias step 
   its Stop now looks for `sessions/<that id>.md` and asks for a new document at the next threshold. No read-only
   fallback kept: nothing is orphaned that a re-ask does not replace, and T3 respawns such processes as R anyway.
 
+Verified live on T3 Code 0.1.15 (2026-12-09, scratch project, local-scope dev install of 0.12.0, t3ctl 0.9.0,
+Claude Code 2.1.340, sonnet, threshold 62k): plain threshold handoff (nudge → doc → fresh `/handoff:resume`, ~5 s);
+background `sleep 300` → refusal (same text as 0.1.12) → one ask turn → agent stopped it → complete; `/handoff:now`
+with an effort switch and a note. Replaced-session wake: a `t3ctl threads send --fresh --queue` during a running turn
+was accepted on 0.1.15 although a background `sleep 75` ran (a plain fresh send on the idle thread was refused); the
+old process stayed alive and its wake produced one `wake of replaced session …; ignored` line, no recovery, no loop.
+T3 0.1.15 shows the wake and the block notice in the thread timeline. T3 PR #51118 (merged 2026-12-08, not in 0.1.15)
+makes exactly that queued fresh send end the old session; the plugin never takes that path (it waits for idle with
+`threads wait` and sends without `--queue`; a refusal is retried after the next idle), so #51118 does not change the
+plugin's flow, only how often a manual queued `/clear` leaves a replaced process behind.
+
 ## Timeline
 
 - v0.4.0: `/clear` + `/handoff:resume` sent with t3ctl. Silently broken by T3's db move.
